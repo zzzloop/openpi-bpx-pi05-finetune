@@ -22,6 +22,7 @@ import openpi.policies.bpx_constants as bpx_constants
 import openpi.policies.bpx_policy as bpx_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+from openpi.shared.bpx_paths import CHECKPOINT_ROOT as _BPX_CHECKPOINT_ROOT
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 from openpi.training import bpx_counterfactual as _bpx_cf
@@ -873,6 +874,7 @@ _CONFIGS = [
     #
     TrainConfig(
         name="pi05_bpx_full",
+        checkpoint_base_dir=_BPX_CHECKPOINT_ROOT,
         model=pi0_config.Pi0Config(pi05=True, action_horizon=30),
         data=LeRobotBpxDataConfig(
             repo_id="bpx/bpx_blocks",
@@ -909,6 +911,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_bpx_full_low_mem",
+        checkpoint_base_dir=_BPX_CHECKPOINT_ROOT,
         model=pi0_config.Pi0Config(pi05=True, action_horizon=30),
         data=LeRobotBpxDataConfig(
             repo_id="bpx/bpx_blocks",
@@ -947,6 +950,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_bpx_full_low_mem_combined",
+        checkpoint_base_dir=_BPX_CHECKPOINT_ROOT,
         model=pi0_config.Pi0Config(pi05=True, action_horizon=30),
         data=LeRobotBpxDataConfig(
             repo_id="bpx/bpx_blocks_combined",
@@ -982,6 +986,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_bpx_full_low_mem_v1_base_estimated",
+        checkpoint_base_dir=_BPX_CHECKPOINT_ROOT,
         checkpoint_limit=3,
         model=pi0_config.Pi0Config(pi05=True, action_horizon=30),
         data=LeRobotBpxDataConfig(
@@ -1019,6 +1024,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_bpx_full_low_mem_multitask_v2",
+        checkpoint_base_dir=_BPX_CHECKPOINT_ROOT,
         model=pi0_config.Pi0Config(pi05=True, action_horizon=30),
         data=LeRobotBpxDataConfig(
             repo_id="bpx/bpx_blocks_multitask_v2",
@@ -1054,6 +1060,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_bpx_lora",
+        checkpoint_base_dir=_BPX_CHECKPOINT_ROOT,
         model=pi0_config.Pi0Config(
             pi05=True,
             action_horizon=30,
@@ -1305,6 +1312,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_bpx_cf_naive_full",
+        checkpoint_base_dir=_BPX_CHECKPOINT_ROOT,
         model=pi0_config.Pi0Config(pi05=True, action_horizon=30),
         data=LeRobotBpxDataConfig(
             repo_id="bpx/bpx_v1_counterfactual_v001",

@@ -7,6 +7,8 @@ import pytest
 from openpi import transforms
 from openpi.policies import bpx_constants
 from openpi.policies import bpx_policy
+from openpi.shared.bpx_paths import CHECKPOINT_ROOT
+from openpi.training import bpx_counterfactual
 from openpi.training import config as config_module
 from openpi.training import optimizer
 
@@ -31,6 +33,7 @@ def test_bpx_train_configs_load_with_expected_contract(
     ema_decay: float | None,
 ):
     train_config = config_module.get_config(config_name)
+    assert train_config.checkpoint_base_dir == CHECKPOINT_ROOT
     repo_id = train_config.data.repo_id
     data_factory = dataclasses.replace(
         train_config.data,
@@ -67,6 +70,11 @@ def test_bpx_train_configs_load_with_expected_contract(
     assert tuple(data_config.data_transforms.inputs[1].mask) == bpx_constants.BPX_DELTA_ACTION_MASK
     assert isinstance(data_config.model_transforms.inputs[-1], transforms.PadStatesAndActions)
     assert data_config.model_transforms.inputs[-1].model_action_dim == 32
+
+
+@pytest.mark.parametrize("config_name", bpx_counterfactual.CONFIGS)
+def test_stage2_new_runs_default_to_new_model_disk(config_name):
+    assert config_module.get_config(config_name).checkpoint_base_dir == CHECKPOINT_ROOT
 
 
 def test_bpx_low_memory_full_config_only_drops_ema_and_reduces_default_batch():

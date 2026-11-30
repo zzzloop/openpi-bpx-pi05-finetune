@@ -13,7 +13,7 @@ const stored = [
   "quadManifest",
 ];
 const stage2FormFields = [
-  "trainConfig", "normConfig", "expName", "cudaDevices", "batchSize", "fsdpDevices", "trainSteps", "saveInterval",
+  "trainConfig", "normConfig", "expName", "checkpointRoot", "cudaDevices", "batchSize", "fsdpDevices", "trainSteps", "saveInterval",
   "trainMode", "initCheckpoint", "validationOutput", "validationManifest", "selectionSuite", "probeOutput",
   "probeCaseSpec", "checkpointLimit",
 ];
@@ -117,6 +117,20 @@ function normalizedPath(path) {
 
 function pathMatches(left, right) {
   return normalizedPath(left) === normalizedPath(right);
+}
+
+function migrateCheckpointDefault() {
+  if (value("trainMode") !== "resume" && studioConfig.legacy_checkpoint_root
+      && pathMatches(value("checkpointRoot"), studioConfig.legacy_checkpoint_root)) {
+    $("checkpointRoot").value = studioConfig.checkpoint_root;
+    localStorage.setItem("bpx-checkpointRoot", studioConfig.checkpoint_root);
+  }
+}
+
+function checkpointDiskLabel(root) {
+  if (root === studioConfig.checkpoint_root) return "新盘";
+  if (root === studioConfig.legacy_checkpoint_root) return "旧盘";
+  return root || "其他目录";
 }
 
 function confirmedSpikeIdentity() {
@@ -851,18 +865,20 @@ function applyCheckpointConfig() {
 
 async function loadCheckpoints(preferred) {
   try {
-  checkpointRecords = await api(`/api/checkpoints?checkpoint_root=${encodeURIComponent(value("checkpointRoot"))}`);
-  const select = $("serveCheckpoint");
-  select.innerHTML = checkpointRecords.length
-    ? checkpointRecords.map((item) => `<option value="${escapeHtml(item.path)}">${escapeHtml(item.config_name)} / ${escapeHtml(item.experiment_name)} / step ${item.step}</option>`).join("")
-    : "<option value=''>没有找到完整 checkpoint</option>";
-  const preferredRecord = checkpointRecords.find((item) => item.path === preferred);
-  const sameConfig = checkpointRecords.find((item) => item.config_name === value("serveConfig"));
-  if (preferredRecord) select.value = preferredRecord.path;
-  else if (sameConfig) select.value = sameConfig.path;
-  applyCheckpointConfig();
-  $("startServe").disabled = !select.value;
-  $("startZeroStateServe").disabled = !select.value;
+    checkpointRecords = await api(`/api/checkpoints?checkpoint_root=${encodeURIComponent(value("checkpointRoot"))}`);
+    const select = $("serveCheckpoint");
+    select.replaceChildren(...(checkpointRecords.length
+      ? checkpointRecords.map((item) => new Option(
+        `[${checkpointDiskLabel(item.source_root)}] ${item.config_name} / ${item.experiment_name} / step ${item.step}`, item.path,
+      ))
+      : [new Option("没有找到完整 checkpoint", "")]));
+    const preferredRecord = checkpointRecords.find((item) => item.path === preferred);
+    const sameConfig = checkpointRecords.find((item) => item.config_name === value("serveConfig"));
+    if (preferredRecord) select.value = preferredRecord.path;
+    else if (sameConfig) select.value = sameConfig.path;
+    applyCheckpointConfig();
+    $("startServe").disabled = !select.value;
+    $("startZeroStateServe").disabled = !select.value;
   } catch (error) {
     checkpointRecords = [];
     $("serveCheckpoint").innerHTML = "<option value=''>扫描失败，请点击刷新重试</option>";
@@ -912,7 +928,7 @@ $("trainingRecipe").addEventListener("change", async () => {
       cudaDevices: "0,1,2,3", batchSize: "4", fsdpDevices: "4", trainSteps: "10000", saveInterval: "1000",
       trainMode: "overwrite", selectionSuite: "", checkpointLimit: "3",
       probeOutput: `${studioConfig.stage2_report_root}/${target}_suite`,
-      initCheckpoint: `${value("checkpointRoot").replace(/\/$/, "")}/${studioConfig.stage2_initial_checkpoint}`,
+      initCheckpoint: studioConfig.stage2_initial_checkpoint,
     };
     if (!value("quadManifest")) $("quadManifest").value = `${studioConfig.stage2_report_root}/quadruples.json`;
     if (!isStage2(previous)) {
@@ -920,6 +936,7 @@ $("trainingRecipe").addEventListener("change", async () => {
     } else {
       ["selectionSuite", "probeOutput", "trainMode", "initCheckpoint"].forEach((id) => { $(id).value = values[id]; });
     }
+    migrateCheckpointDefault();
     $("trainConfig").value = target;
     await synchronizeConfig({target: $("trainConfig")});
   } else {
@@ -933,6 +950,7 @@ $("trainingRecipe").addEventListener("change", async () => {
         validationOutput: studioConfig.validation_split, probeOutput: studioConfig.selection_suite_output,
       }).forEach(([id, val]) => { $(id).value = val || ""; });
     }
+    migrateCheckpointDefault();
     renderTrainingRecipe();
     await loadConfigProfile();
     save();
@@ -951,6 +969,11 @@ $("spikeSource").addEventListener("change", loadConfigProfile);
 $("checkpointRoot").addEventListener("change", async () => {
   await Promise.all([loadCheckpoints(value("serveCheckpoint")), refreshSystem()]);
   if (currentConfigProfile) renderConfigProfile(currentConfigProfile);
+});
+$("trainMode").addEventListener("change", () => {
+  migrateCheckpointDefault();
+  save();
+  refreshSystem();
 });
 
 async function init() {
@@ -993,6 +1016,7 @@ async function init() {
       if (["cleanOutput", "exportSource"].includes(id) && pathMatches($(id).value, `${config.hf_lerobot_home}/bpx/bpx_v2_humanoid`)) $(id).value = val;
       if ($(id) && !$(id).value) $(id).value = val;
     });
+    migrateCheckpointDefault();
     $("bpxConfigNames").innerHTML = config.known_config_names.map((name) => `<option value="${escapeHtml(name)}"></option>`).join("");
     renderTrainingRecipe();
     await Promise.allSettled([

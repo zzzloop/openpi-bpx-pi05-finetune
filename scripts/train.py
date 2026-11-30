@@ -23,6 +23,7 @@ import wandb
 
 import openpi.models.model as _model
 import openpi.shared.array_typing as at
+from openpi.shared.bpx_paths import CHECKPOINT_ROOT as _BPX_CHECKPOINT_ROOT
 import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
 from openpi.training import bpx_counterfactual as _bpx_cf
@@ -360,6 +361,13 @@ def _run_stage2_smoke(config, init_rng, train_rng, mesh, data_sharding, replicat
 
 def main(config: _config.TrainConfig):
     config = _validation_split.configure(config)
+    if isinstance(config.data, _config.LeRobotBpxDataConfig):
+        checkpoint_root = pathlib.Path(config.checkpoint_base_dir).expanduser().resolve()
+        if (not config.stage2_smoke_test and checkpoint_root == pathlib.Path(_BPX_CHECKPOINT_ROOT).resolve()
+                and not checkpoint_root.is_dir()):
+            raise FileNotFoundError(f"Mount the BPX model disk and create {checkpoint_root} before training")
+        if config.resume and not config.checkpoint_dir.is_dir():
+            raise FileNotFoundError(f"Resume requires the original --checkpoint-base-dir: {config.checkpoint_dir}")
     source = None
     if config.init_checkpoint:
         source = pathlib.Path(config.init_checkpoint).expanduser().resolve()

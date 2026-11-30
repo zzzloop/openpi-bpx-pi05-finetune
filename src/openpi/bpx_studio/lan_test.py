@@ -47,6 +47,56 @@ def test_custom_checkpoint_root_and_missing_disk_path(tmp_path, monkeypatch):
         assert client.get("/api/next-experiment", params=params).json()["experiment_name"].endswith("v002")
 
 
+def test_checkpoint_discovery_merges_disks_without_repointing_initial_weights(tmp_path, monkeypatch):
+    from openpi.bpx_studio.bpx_studio_test import _openpi_root
+
+    project = _openpi_root(tmp_path / "project")
+    data_root = tmp_path / "scratch"
+    old_root = data_root / "checkpoints"
+    new_root = tmp_path / "new_disk" / "pi05_checkpoints"
+    custom_root = tmp_path / "custom"
+    monkeypatch.setattr(api, "CHECKPOINT_ROOT", str(new_root))
+    monkeypatch.setattr(api.JobManager, "start", lambda self, kind, spec: {
+        "kind": kind, "argv": list(spec.argv), "env": dict(spec.env)})
+
+    def checkpoint(relative, *, selected=False):
+        (relative / "params").mkdir(parents=True)
+        (relative / "assets").mkdir()
+        if selected:
+            (relative / "selection.json").write_text("{}")
+        return str(relative)
+
+    config = api.DEFAULT_CONFIG_NAME
+    relative = pathlib.Path(config) / "bpx_v2_humanoid_bs2_v001" / "100"
+    old = checkpoint(old_root / relative)
+    extra = checkpoint(custom_root / "config" / "experiment" / "200")
+    app = api.create_app(state_dir=tmp_path / "state", project_root=project, data_root=data_root)
+    with TestClient(app) as client:
+        defaults = client.get("/api/config").json()
+        assert defaults["checkpoint_root"] == str(new_root)
+        assert defaults["legacy_checkpoint_root"] == str(old_root)
+        assert defaults["stage2_initial_checkpoint"] == str(old_root / api.bpx_counterfactual.INITIAL_CHECKPOINT)
+        assert [record["path"] for record in client.get("/api/checkpoints").json()] == [old]
+
+        new = checkpoint(new_root / relative)
+        selected = checkpoint(new_root / config / "exp" / "selected_checkpoints" / "200", selected=True)
+        (new_root / config / "exp" / "300.orbax-checkpoint-tmp" / "params").mkdir(parents=True)
+        records = client.get("/api/checkpoints", params={"checkpoint_root": str(new_root)}).json()
+        assert len(records) == 3
+        assert {r["path"]: r["source_root"] for r in records} == {
+            new: str(new_root), selected: str(new_root), old: str(old_root),
+        }
+        records = client.get("/api/checkpoints", params={"checkpoint_root": str(custom_root)}).json()
+        assert {r["path"] for r in records} == {new, selected, old, extra}
+        assert client.get("/api/next-experiment").json()["experiment_name"].endswith("v002")
+        for path in (new, old, selected):
+            for zero_state in (False, True):
+                response = client.post("/api/jobs/serve", json={"openpi_root": str(project), "config_name": config,
+                                      "checkpoint_dir": path, "bpx_zero_state": zero_state})
+                assert response.status_code == 200, response.text
+                assert f"--policy.dir={path}" in response.json()["argv"]
+
+
 def test_default_clean_path_matches_registered_config(tmp_path):
     import ast
     source = pathlib.Path(__file__).parents[1] / "training" / "config.py"

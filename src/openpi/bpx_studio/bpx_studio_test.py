@@ -30,16 +30,17 @@ def _openpi_root(tmp_path: pathlib.Path) -> pathlib.Path:
     return tmp_path
 
 
-def test_default_paths_keep_large_artifacts_under_data_root(tmp_path: pathlib.Path) -> None:
+def test_default_paths_separate_model_storage_from_data_root(tmp_path: pathlib.Path) -> None:
     paths = default_paths(tmp_path)
     assert paths["hf_lerobot_home"] == str(tmp_path / "lerobot")
-    assert paths["checkpoint_root"] == str(tmp_path / "checkpoints")
+    assert paths["checkpoint_root"] == "/data/zk_ws/pi05_checkpoints"
+    assert paths["legacy_checkpoint_root"] == str(tmp_path / "checkpoints")
     assert paths["state_root"] == str(tmp_path / "dashboard_state")
     assert pathlib.Path(paths["raw_dataset"]).parts[-3:] == ("lerobot", "bpx", "bpx_v2_humanoid_raw")
     assert pathlib.Path(paths["clean_dataset"]).parts[-3:] == ("lerobot", "bpx", "bpx_blocks_multitask_v2")
     assert paths["spike_scan_report"].endswith("bpx_v2_humanoid_spikes_scan.json")
     assert paths["spike_clean_report"].endswith("bpx_v2_humanoid_spikes_clean.json")
-    assert all(pathlib.Path(path).is_relative_to(tmp_path) for path in paths.values())
+    assert all(pathlib.Path(path).is_relative_to(tmp_path) for key, path in paths.items() if key != "checkpoint_root")
 
 
 def test_checkpoint_discovery_ignores_incomplete_saves_and_increments_experiment(tmp_path: pathlib.Path) -> None:
@@ -141,6 +142,7 @@ def test_studio_launcher_is_strictly_offline() -> None:
 def test_train_command_preserves_known_two_gpu_contract(tmp_path: pathlib.Path) -> None:
     root = _openpi_root(tmp_path / "openpi")
     checkpoint_root = tmp_path / "scratch" / "checkpoints"
+    (checkpoint_root / "pi05_bpx_full_low_mem_multitask_v2" / "bpx_multitask_v2_bs2").mkdir(parents=True)
     spec = commands.build_train(
         {
             "openpi_root": str(root),
@@ -168,6 +170,23 @@ def test_train_command_preserves_known_two_gpu_contract(tmp_path: pathlib.Path) 
     assert "--resume" in spec.argv
     assert "--checkpoint-limit=3" in spec.argv
     assert spec.total_units == 200000
+
+
+def test_new_train_uses_new_model_disk_and_missing_root_is_explicit(tmp_path, monkeypatch):
+    root = _openpi_root(tmp_path / "openpi")
+    new_disk = tmp_path / "new_disk" / "pi05_checkpoints"
+    monkeypatch.setattr(commands, "CHECKPOINT_ROOT", str(new_disk))
+    options = dict(openpi_root=str(root), config_name="config", exp_name="exp", cuda_devices="2,3", batch_size=2,
+                   fsdp_devices=2, memory_fraction=0.96, num_train_steps=100, save_interval=50, keep_period=100)
+    with pytest.raises(ValueError, match="确认数据盘已挂载"):
+        commands.build_train(options)
+    assert not new_disk.exists()
+    new_disk.mkdir(parents=True)
+    spec = commands.build_train(options)
+    assert f"--checkpoint-base-dir={new_disk}" in spec.argv
+    assert spec.env["WANDB_DIR"] == str(new_disk / "config" / "exp")
+    with pytest.raises(ValueError, match="原实验所在的 Checkpoint 根目录"):
+        commands.build_train({**options, "mode": "resume"})
 
 
 @pytest.mark.parametrize("mode", [None, "offline", "online", "disabled", "invalid"])

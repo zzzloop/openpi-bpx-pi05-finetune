@@ -35,6 +35,7 @@ from openpi.bpx_studio.config_profile import read_config_binding
 from openpi.bpx_studio.status_probe import CachedProbe
 from openpi.bpx_studio.spike_viewer import load_spike_trace
 from openpi.bpx_studio.spike_viewer import summarize_spike_report
+from openpi.shared.bpx_paths import CHECKPOINT_ROOT
 from openpi.training import bpx_counterfactual
 
 DEFAULT_DATA_ROOT = pathlib.Path("/scratch/bpx_datasets")
@@ -109,7 +110,7 @@ class TrainRequest(DataEnvironment):
     openpi_root: str
     config_name: str
     exp_name: str
-    checkpoint_base_dir: str
+    checkpoint_base_dir: str = CHECKPOINT_ROOT
     cuda_devices: str = "2,3"
     memory_fraction: float = Field(default=0.96, ge=0.1, le=1.0)
     batch_size: int = Field(default=2, ge=1)
@@ -154,7 +155,8 @@ def default_paths(data_root: pathlib.Path) -> dict[str, str]:
     return {
         "data_root": str(root),
         "hf_lerobot_home": str(root / "lerobot"),
-        "checkpoint_root": str(root / "checkpoints"),
+        "checkpoint_root": CHECKPOINT_ROOT,
+        "legacy_checkpoint_root": str(root / "checkpoints"),
         "hf_home": str(root / "cache" / "huggingface"),
         "hf_datasets_cache": str(root / "cache" / "huggingface" / "datasets"),
         "uv_cache_dir": str(root / "cache" / "uv"),
@@ -180,7 +182,7 @@ def _checkpoints(checkpoint_root: pathlib.Path) -> list[dict[str, str | int]]:
         return records
     for params in checkpoint_root.glob("*/*/*/params"):
         step_dir = params.parent
-        if not step_dir.name.isdigit() or not (step_dir / "assets").is_dir():
+        if not step_dir.name.isdigit() or not params.is_dir() or not (step_dir / "assets").is_dir():
             continue
         records.append(
             {
@@ -188,14 +190,21 @@ def _checkpoints(checkpoint_root: pathlib.Path) -> list[dict[str, str | int]]:
                 "experiment_name": step_dir.parent.name,
                 "step": int(step_dir.name),
                 "path": str(step_dir.resolve()),
+                "source_root": str(checkpoint_root),
             }
         )
     for params in checkpoint_root.glob("*/*/selected_checkpoints/*/params"):
         step_dir = params.parent
-        if step_dir.name.isdigit() and (step_dir / "assets").is_dir() and (step_dir / "selection.json").is_file():
+        if (step_dir.name.isdigit() and params.is_dir() and (step_dir / "assets").is_dir()
+                and (step_dir / "selection.json").is_file()):
             records.append({"config_name": step_dir.parents[2].name,
                             "experiment_name": step_dir.parents[1].name+" / SELECTED",
-                            "step": int(step_dir.name), "path": str(step_dir.resolve())})
+                            "step": int(step_dir.name), "path": str(step_dir.resolve()),
+                            "source_root": str(checkpoint_root)})
+    return _sort_checkpoints(records)
+
+
+def _sort_checkpoints(records):
     return sorted(
         records,
         key=lambda item: (str(item["config_name"]), str(item["experiment_name"]), int(item["step"])),
@@ -324,6 +333,9 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
     manager = JobManager(state_dir)
     gpu_probe = CachedProbe(_gpu_snapshot)
     app = FastAPI(title="OpenPI BPX Research Studio")
+    paths = default_paths(data_root)
+    new_checkpoint_root = pathlib.Path(paths["checkpoint_root"]).resolve()
+    legacy_checkpoint_root = pathlib.Path(paths["legacy_checkpoint_root"]).resolve()
 
     def start(kind: str, builder):
         try:
@@ -343,17 +355,16 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
 
     @app.get("/api/config")
     def config():
-        checkpoint_root = data_root / "checkpoints"
         return {
             "default_openpi_root": str(project_root),
             "default_workers": 32,
             "default_config_name": DEFAULT_CONFIG_NAME,
             "known_config_names": list(BPX_CONFIG_PURPOSES),
             "stage2_configs": bpx_counterfactual.CONFIGS,
-            "stage2_initial_checkpoint": bpx_counterfactual.INITIAL_CHECKPOINT,
+            "stage2_initial_checkpoint": str(legacy_checkpoint_root / bpx_counterfactual.INITIAL_CHECKPOINT),
             "stage2_report_root": str(data_root / "reports/bpx_v1_counterfactual_v001"),
-            "default_experiment_name": _next_experiment(checkpoint_root, DEFAULT_CONFIG_NAME),
-            **default_paths(data_root),
+            "default_experiment_name": _next_experiment(new_checkpoint_root, DEFAULT_CONFIG_NAME),
+            **paths,
         }
 
     @app.get("/api/config-profile")
@@ -370,13 +381,19 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
 
     @app.get("/api/checkpoints")
     def checkpoints(checkpoint_root: str = ""):
-        root = pathlib.Path(checkpoint_root).expanduser().resolve() if checkpoint_root else data_root / "checkpoints"
-        return _checkpoints(root)
+        roots = [new_checkpoint_root, legacy_checkpoint_root]
+        if checkpoint_root.strip():
+            roots.append(pathlib.Path(checkpoint_root).expanduser().resolve())
+        records = {}
+        for root in dict.fromkeys(roots):
+            for record in _checkpoints(root):
+                records.setdefault(record["path"], record)
+        return _sort_checkpoints(records.values())
 
     @app.get("/api/next-experiment")
     def next_experiment(config_name: str = DEFAULT_CONFIG_NAME, checkpoint_root: str = ""):
         try:
-            root = pathlib.Path(checkpoint_root).expanduser().resolve() if checkpoint_root else data_root / "checkpoints"
+            root = pathlib.Path(checkpoint_root).expanduser().resolve() if checkpoint_root else new_checkpoint_root
             return {"experiment_name": _next_experiment(root, config_name)}
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
@@ -550,7 +567,6 @@ def main() -> None:
     for key in (
         "data_root",
         "hf_lerobot_home",
-        "checkpoint_root",
         "hf_home",
         "hf_datasets_cache",
         "uv_cache_dir",

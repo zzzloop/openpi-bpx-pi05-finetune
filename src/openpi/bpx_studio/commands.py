@@ -7,6 +7,7 @@ import pathlib
 import re
 import sys
 
+from openpi.shared.bpx_paths import CHECKPOINT_ROOT
 from openpi.training import bpx_counterfactual
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -203,7 +204,7 @@ def build_train(values: Mapping[str, object]) -> CommandSpec:
     root = _openpi_root(str(values["openpi_root"]))
     config = _name(str(values["config_name"]), "训练配置名")
     experiment = _name(str(values["exp_name"]), "实验名")
-    checkpoint_root = _output_path(str(values["checkpoint_base_dir"]), "checkpoint 根目录")
+    checkpoint_root = _output_path(str(values.get("checkpoint_base_dir", CHECKPOINT_ROOT)), "checkpoint 根目录")
     batch_size = _positive(int(values["batch_size"]), "batch size", maximum=65536)
     steps = _positive(int(values["num_train_steps"]), "训练步数")
     fsdp_devices = _positive(int(values["fsdp_devices"]), "FSDP 设备数", maximum=64)
@@ -265,6 +266,10 @@ def build_train(values: Mapping[str, object]) -> CommandSpec:
     if wandb_mode not in {"offline", "online", "disabled"}:
         raise ValueError("W&B 模式只能是 offline、online 或 disabled")
     experiment_dir = checkpoint_root / config / experiment
+    if not smoke and checkpoint_root == pathlib.Path(CHECKPOINT_ROOT).resolve() and not checkpoint_root.is_dir():
+        raise ValueError(f"新 checkpoint 目录不存在；请先确认数据盘已挂载并创建目录: {checkpoint_root}")
+    if mode == "resume" and not experiment_dir.is_dir():
+        raise ValueError(f"续训实验目录不存在，请填写原实验所在的 Checkpoint 根目录: {experiment_dir}")
     if mode == "overwrite" and not smoke and experiment_dir.exists():
         raise ValueError("实验目录已存在，请换一个实验名，或选择断点续训，避免覆盖 checkpoint")
     env = _data_environment({key: str(value) for key, value in values.items()})

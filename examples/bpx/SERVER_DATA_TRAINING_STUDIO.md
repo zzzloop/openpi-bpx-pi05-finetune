@@ -5,7 +5,8 @@
 ## 路径边界
 
 - 代码、虚拟环境和小型归一化资产：`~/zzk_data/openpi-bpx-pi05-finetune`
-- 大型数据、缓存、报告和 checkpoint：`/scratch/bpx_datasets`
+- 数据、缓存和报告：`/scratch/bpx_datasets`
+- 新训练的 checkpoint：`/data/zk_ws/pi05_checkpoints/<config>/<experiment>/<step>`；旧模型仍在 `/scratch/bpx_datasets/checkpoints`，不用迁移。
 - 默认不会把数据集、checkpoint 或缓存写入 `/home`。
 
 推荐目录：
@@ -15,7 +16,7 @@
 ├── lerobot/             # LeRobot 权威数据集
 ├── cleaned/             # 独立清洗版本
 ├── exports/             # HDF5 等派生格式
-├── checkpoints/         # OpenPI checkpoint
+├── checkpoints/         # 已有的旧 checkpoint（保留）
 ├── reports/             # 审计与毛刺报告
 ├── cache/
 │   ├── huggingface/
@@ -26,6 +27,8 @@
 
 归一化统计仍由 OpenPI 按配置写入仓库的 `assets/<config>/.../norm_stats.json`。它很小，而且必须和训练 config 对应，不需要迁到 `/scratch`。
 
+训练前确认 `/data/zk_ws` 所在数据盘已经挂载，并让训练账号拥有 `/data/zk_ws/pi05_checkpoints` 的写权限。启动工作台不要求新盘已就绪，仍能扫描旧模型；默认新目录不存在时不会开始正式训练。网页会把旧的默认训练目录切换到新盘，但保留续训表单的旧路径和手填的自定义目录。续训旧实验时使用原模型根目录（命令行显式传 `--checkpoint-base-dir=/scratch/bpx_datasets/checkpoints`）；Stage-2 的 `18000` 初始化权重也仍从旧路径读取。
+
 ## 首次启动
 
 ```bash
@@ -35,12 +38,14 @@ mkdir -p \
   /scratch/bpx_datasets/lerobot \
   /scratch/bpx_datasets/cleaned \
   /scratch/bpx_datasets/exports \
-  /scratch/bpx_datasets/checkpoints \
   /scratch/bpx_datasets/reports \
   /scratch/bpx_datasets/cache/huggingface/datasets \
   /scratch/bpx_datasets/cache/uv \
   /scratch/bpx_datasets/tmp \
   /scratch/bpx_datasets/dashboard_state
+
+# 确认新数据盘已挂载后再创建
+mkdir -p /data/zk_ws/pi05_checkpoints
 
 uv sync --frozen
 ```
@@ -96,7 +101,7 @@ Studio为**归一化子进程**设置`JAX_PLATFORMS=cpu`与空的`CUDA_VISIBLE_D
 
 仪表盘训练默认设置**子进程** `WANDB_MODE=offline`，不让可选的云端日志连接阻塞训练。模型训练页可选“离线记录 / 在线同步 / 关闭 W&B 记录”；在线模式需要用户明确选择，并自行具备服务权限和可用网络。API 未传该字段的旧页面/客户端同样默认离线；不改系统、父进程或其他项目的 W&B 设置，不修改已有 API key。
 
-`WANDB_DIR` 指向当前实验的 checkpoint 根目录（Orbax 在 W&B 初始化前创建），默认实际日志位于 `/scratch/bpx_datasets/checkpoints/<config>/<experiment>/wandb/`，不继续往代码目录或 `/home` 累积 W&B run 图像/日志。工作台原有 `monitoring/` 下的训练/验证 Loss、JSONL、CSV、图表、选模依据及最多3个模型策略独立保留。切换 W&B 模式不更改训练损失、数据、统计、GPU、batch/FSDP、保存频率或优化器。
+`WANDB_DIR` 指向当前实验的 checkpoint 根目录（Orbax 在 W&B 初始化前创建），新实验默认日志位于 `/data/zk_ws/pi05_checkpoints/<config>/<experiment>/wandb/`，不继续往代码目录或 `/home` 累积 W&B run 图像/日志。工作台原有 `monitoring/` 下的训练/验证 Loss、JSONL、CSV、图表、选模依据及最多3个模型策略独立保留。切换 W&B 模式不更改训练损失、数据、统计、GPU、batch/FSDP、保存频率或优化器。
 
 2026-10-31 的日志已在启动约8秒后越过 GPU 初始化、创建 Orbax 管理器，随后在 `init_wandb → wandb.init` 得到 `failed to upsert bucket: 403 Forbidden`。这是云端请求拒绝，不是数据损坏或显存不足；403 的具体网络/账号/权限原因仅凭该日志不能区分。离线模式是解除云端依赖，不声称修好了云端授权。
 
@@ -187,7 +192,7 @@ timeout -k 5s 90s .venv/bin/python -u -m openpi.bpx_studio.cpu_affinity \
   → /scratch/bpx_datasets/lerobot/bpx/bpx_blocks_multitask_v2
   → 归一化
   → OpenPI 训练
-  → /scratch/bpx_datasets/checkpoints/<config>/<experiment>/<step>
+  → /data/zk_ws/pi05_checkpoints/<config>/<experiment>/<step>
   → checkpoint 推理服务
 ```
 
@@ -201,7 +206,7 @@ timeout -k 5s 90s .venv/bin/python -u -m openpi.bpx_studio.cpu_affinity \
 8. 归一化和训练始终共用同一个 Config。页面会读取该 Config 的 `repo_id`，明确展示实际 LeRobot 数据目录、归一化写入路径和训练加载路径，并检查它们是否与毛刺清洗输出贯通。
 9. 默认使用 32 workers 计算全部归一化统计。检查 `norm_stats.json` 后启动训练。两张 48 GiB GPU 的已验证基线为 CUDA `2,3`、显存比例 `0.96`、global batch `2`、FSDP `2`。
 10. Experiment name 会检查当前 config 的已有目录并从 `bpx_v2_humanoid_bs2_v001` 开始递增，防止覆盖已有实验；仍允许人工改名。
-11. “模型推理”会扫描 `/scratch/bpx_datasets/checkpoints` 下所有 config 和 experiment 中同时具有 `params/` 和 `assets/` 的完整 checkpoint，忽略 `.orbax-checkpoint-tmp-*`。列表完整显示 `Config / Experiment / Step`，选择后自动匹配推理 Config，再启动仓库原生 `serve_policy.py`。停止按钮会终止该推理任务。
+11. “模型推理”同时扫描 `/data/zk_ws/pi05_checkpoints`、`/scratch/bpx_datasets/checkpoints` 与手动填写的训练根目录，列出同时具有 `params/` 和 `assets/` 的完整 checkpoint（包括有 `selection.json` 的优选归档），忽略 `.orbax-checkpoint-tmp-*`。列表标出来源和 `Config / Experiment / Step`，选择后自动匹配推理 Config，使用该模型的绝对路径启动 `serve_policy.py`。停止按钮会终止该推理任务。
 
 ## Config 与数据源的严格关系
 
