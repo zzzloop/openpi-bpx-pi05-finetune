@@ -93,7 +93,7 @@ class EvaluationHistory:
         return record
 
     def mark_checkpoint_complete(self, step: int) -> None:
-        """Selection calls this only AFTER Orbax wait_until_finished returns."""
+        """Mark an evaluation only after its corresponding checkpoint is committed."""
         for record in self.records:
             if record["step"] == step:
                 record["checkpoint_saved"] = True

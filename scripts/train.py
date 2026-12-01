@@ -437,9 +437,10 @@ def main(config: _config.TrainConfig):
     )
     best_validation = None
     if validation_limit is not None:
-        best_validation = _validation_retention.ValidationRetention(run_dir, validation_limit)
+        best_validation = _validation_retention.DeferredValidationRetention(
+            _validation_retention.ValidationRetention(run_dir, validation_limit))
         logging.info("Checkpoint retention: total <= %d after saves; latest resumable=%d, "
-                     "one lowest raw validation loss (weights only)",
+                     "one lowest raw validation loss (weights only, buffered until normal save if host memory allows)",
                      validation_limit, ordinary_keep)
     elif config.checkpoint_limit is not None:
         logging.info("Checkpoint retention: total <= %d after save/selection; latest resumable=%d, "
@@ -537,7 +538,20 @@ def main(config: _config.TrainConfig):
                        in_shardings=(train_state_sharding.params, replicated_sharding, data_sharding),
                        out_shardings=replicated_sharding)
 
-    def run_evaluation(step):
+    def save_best_validation(directory, params):
+        checkpoint_manager.wait_until_finished()
+        _checkpoints.save_validation_weights(directory, params, data_loader)
+
+    def flush_best_validation():
+        if best_validation is not None:
+            started = time.monotonic()
+            saved_step = best_validation.flush()
+            if saved_step is not None:
+                logging.info("Saved buffered best validation checkpoint step %d in %.1f s",
+                             saved_step, time.monotonic() - started)
+                evaluation_history.mark_checkpoint_complete(saved_step)
+
+    def run_evaluation(step, *, at_save_boundary=False):
         started = time.monotonic()
         params = train_state.ema_params if selector is not None and train_state.ema_params is not None else train_state.params
         results = {}
@@ -553,13 +567,33 @@ def main(config: _config.TrainConfig):
         val_loss, val_se = results["validation"]
         evaluation_seconds = time.monotonic() - started
         if best_validation is not None:
-            def save_best(directory):
-                checkpoint_manager.wait_until_finished()
-                _checkpoints.save_validation_weights(directory, params, data_loader)
+            def capture():
+                if at_save_boundary:
+                    return None  # Write directly at the boundary; no host snapshot needed.
+                size = sum(leaf.nbytes for leaf in jax.tree.leaves(params))
+                if not _validation_retention.host_snapshot_fits(size):
+                    logging.warning("Not enough confirmed host memory to buffer %.1f GiB; saving step %d now",
+                                    size / (1 << 30), step)
+                    return None
+                try:
+                    host_params = jax.device_get(params)
+                    if jax.default_backend() == "cpu":
+                        # CPU device_get may expose a view; next train step can donate the original buffers.
+                        host_params = jax.tree.map(np.copy, host_params)
+                except MemoryError:
+                    logging.warning("Could not allocate validation snapshot; saving step %d now", step)
+                    return None
+                return functools.partial(save_best_validation, params=host_params)
 
-            checkpoint_saved = best_validation.consider(step, val_loss=val_loss, save=save_best)
-            if checkpoint_saved:
-                logging.info("Saved best validation checkpoint step %d (validation loss %.8g)", step, val_loss)
+            checkpoint_started = time.monotonic()
+            best_status = best_validation.consider(
+                step, val_loss=val_loss, capture=capture,
+                save_now=functools.partial(save_best_validation, params=params),
+            )
+            checkpoint_saved = best_status == "saved"
+            if best_status is not None:
+                logging.info("%s best validation checkpoint step %d in %.1f s (validation loss %.8g)",
+                             best_status.capitalize(), step, time.monotonic() - checkpoint_started, val_loss)
         else:
             checkpoint_saved = selector is None and (
                 (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1
@@ -571,7 +605,9 @@ def main(config: _config.TrainConfig):
                 if key in ("train_eval_loss", "val_loss", "generalization_gap", "val_stderr",
                            "best_validation_step", "best_validation_loss", "overfit_warning", "evaluation_seconds")}
 
-    def flush_metrics(step: int, visualized_batch, *, final: bool = False, evaluate: bool = True) -> None:
+    def flush_metrics(
+        step: int, visualized_batch, *, final: bool = False, evaluate: bool = True, save_boundary: bool = False
+    ) -> None:
         nonlocal infos
         if not infos:
             return
@@ -582,7 +618,7 @@ def main(config: _config.TrainConfig):
         }
         reduced_info = jax.device_get(reduced_info)
         if evaluation_history is not None and evaluate and (step % config.validation_interval == 0 or final):
-            reduced_info.update(run_evaluation(step))
+            reduced_info.update(run_evaluation(step, at_save_boundary=save_boundary))
         scalar_info = {key: value for key, value in reduced_info.items() if np.asarray(value).ndim == 0}
         info_str = ", ".join(f"{key}={float(value):.4g}" for key, value in scalar_info.items())
         pbar.write(f"Step {step}: {info_str}")
@@ -697,11 +733,14 @@ def main(config: _config.TrainConfig):
                     train_state, info = ptrain_step(train_rng, train_state, batch)
             last_completed_step = step
             infos.append(info)
-            if step % config.log_interval == 0:
-                flush_metrics(step, last_trained_batch, final=step == config.num_train_steps - 1)
+            final = step == config.num_train_steps - 1
+            save_boundary = (step % config.save_interval == 0 and step > start_step) or final
+            if step % config.log_interval == 0 or (best_validation is not None and final):
+                flush_metrics(step, last_trained_batch, final=final, save_boundary=save_boundary)
             batch = next(data_iter)
 
-            if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
+            if save_boundary:
+                flush_best_validation()
                 if selector and infos:
                     flush_metrics(step, last_trained_batch, final=step == config.num_train_steps-1)
                 _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
@@ -716,6 +755,7 @@ def main(config: _config.TrainConfig):
                                                {"step": step, "error": str(error), "selected": False})
 
         flush_metrics(config.num_train_steps - 1, last_trained_batch, final=True)
+        flush_best_validation()
         logging.info("Waiting for checkpoint manager to finish")
         checkpoint_manager.wait_until_finished()
     finally:

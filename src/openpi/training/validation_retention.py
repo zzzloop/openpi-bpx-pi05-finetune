@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import dataclasses
 import json
 import math
 import os
 import pathlib
 import re
 import shutil
+from typing import Literal
 import uuid
 
 
@@ -18,6 +21,43 @@ _VERSION = 2
 _VERSION_KEYS = {1: {"val_loss", "val_train_ratio"}, _VERSION: {"val_loss"}}
 _ARCHIVE = re.compile(r"(?P<step>[0-9]+)-[0-9a-f]{32}")
 _PARTIAL = re.compile(r"\.(?P<archive>[0-9]+-[0-9a-f]{32})\.partial")
+_GIB = 1 << 30
+
+
+def host_snapshot_fits(
+    payload_bytes: int, *, proc_root=pathlib.Path("/proc"), cgroup_root=pathlib.Path("/sys/fs/cgroup")
+) -> bool:
+    """Avoid a persistent host copy if memory headroom is low or cannot be measured."""
+    try:
+        lines = (proc_root / "meminfo").read_text().splitlines()
+        available = next(int(line.split()[1]) * 1024 for line in lines if line.startswith("MemAvailable:"))
+        groups = (proc_root / "self/cgroup").read_text().splitlines()
+        v2 = next((line[3:] for line in groups if line.startswith("0::")), None)
+        v1 = next((line.split(":", 2)[2] for line in groups if "memory" in line.split(":")[1].split(",")), None)
+        if v1 is not None or v2 is not None:
+            if v1 is not None:
+                root, membership = cgroup_root / "memory", v1
+                limit_name, usage_name = "memory.limit_in_bytes", "memory.usage_in_bytes"
+            else:
+                root, membership = cgroup_root, v2
+                limit_name, usage_name = "memory.max", "memory.current"
+            group = root / membership.lstrip("/")
+            if (".." in group.relative_to(root).parts or not group.is_dir()
+                    or (v1 is not None and not (group / limit_name).is_file())):
+                return False
+            while True:
+                limit_path = group / limit_name
+                if limit_path.exists():
+                    maximum = limit_path.read_text().strip()
+                    if maximum != "max":
+                        available = min(available, int(maximum) - int((group / usage_name).read_text()))
+                if group == root:
+                    break
+                group = group.parent
+    except (OSError, StopIteration, ValueError, IndexError):
+        return False
+    # Allow temporary transfer/serialization copies and leave a reserve for training.
+    return available >= 2 * payload_bytes + 4 * _GIB
 
 
 def _write_json(path, data):
@@ -97,17 +137,17 @@ class ValidationRetention:
             self.state = {"version": _VERSION, "limit": limit, "winners": {}}
             _write_json(self.index, self.state)
 
+    def improves(self, val_loss: float) -> bool:
+        previous = self.state["winners"].get("val_loss")
+        return math.isfinite(val_loss) and val_loss >= 0 and (previous is None or val_loss < previous["val_loss"])
+
     def consider(self, step: int, *, val_loss: float, save) -> bool:
         """Use the chart's raw validation minimum. Equal values keep the first evaluation."""
-        if type(step) is not int or step < 0:
-            raise ValueError("Validation checkpoint step must be a nonnegative integer")
-        if not math.isfinite(val_loss) or val_loss < 0:
-            return False
-        winners = self.state["winners"]
-        previous = winners.get("val_loss")
-        if previous is not None and val_loss >= previous["val_loss"]:
+        _validate_step(step)
+        if not self.improves(val_loss):
             return False
 
+        winners = self.state["winners"]
         record = {"step": step, "val_loss": val_loss, "archive": f"{step}-{uuid.uuid4().hex}"}
         destination = self.root / record["archive"]
         staging = self.root / f".{destination.name}.partial"
@@ -145,3 +185,48 @@ class ValidationRetention:
             record = metadata.get("record") if isinstance(metadata, dict) else None
             if isinstance(record, dict) and metadata.get("owner") == str(self.root) and record.get("archive") == name:
                 shutil.rmtree(directory)
+
+
+def _validate_step(step: int) -> None:
+    if type(step) is not int or step < 0:
+        raise ValueError("Validation checkpoint step must be a nonnegative integer")
+
+
+_Writer = Callable[[pathlib.Path], None]
+
+
+@dataclasses.dataclass(frozen=True)
+class _PendingBest:
+    step: int
+    val_loss: float
+    save: _Writer
+
+
+class DeferredValidationRetention:
+    """Batch disk writes without changing the winning evaluation or keeping GPU buffers."""
+
+    def __init__(self, store: ValidationRetention):
+        self.store = store
+        self._pending: _PendingBest | None = None
+
+    def consider(
+        self, step: int, *, val_loss: float, capture: Callable[[], _Writer | None], save_now: _Writer
+    ) -> Literal["buffered", "saved"] | None:
+        _validate_step(step)
+        if not self.store.improves(val_loss) or (self._pending is not None and val_loss >= self._pending.val_loss):
+            return None
+        # Drop the previous host copy before allocating its replacement.
+        self._pending = None
+        writer = capture()
+        if writer is None:
+            return "saved" if self.store.consider(step, val_loss=val_loss, save=save_now) else None
+        self._pending = _PendingBest(step, val_loss, writer)
+        return "buffered"
+
+    def flush(self) -> int | None:
+        if self._pending is None:
+            return None
+        candidate = self._pending
+        written = self.store.consider(candidate.step, val_loss=candidate.val_loss, save=candidate.save)
+        self._pending = None
+        return candidate.step if written else None

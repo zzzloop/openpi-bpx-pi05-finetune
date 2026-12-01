@@ -6,6 +6,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 import pytest
 
+from openpi.models import model
 from openpi.shared import normalize
 from openpi.training import validation_retention
 from openpi.training.checkpoint_selection import SelectionHistory
@@ -84,13 +85,18 @@ def test_validation_archives_restore_weights_and_keep_two_resumable_steps_with_n
     manager, _ = initialize_checkpoint_dir(
         run, keep_period=5, overwrite=False, resume=False, checkpoint_limit=limit - 2)
     store = validation_retention.ValidationRetention(run, limit)
+    deferred = validation_retention.DeferredValidationRetention(store)
     stats = {"state": normalize.NormStats(mean=np.array([0.0]), std=np.array([1.0]))}
     data = SimpleNamespace(data_config=lambda: SimpleNamespace(asset_id="bpx/fixture", norm_stats=stats))
     try:
         for step, val in [(1, 0.1), (4, 0.4)]:
-            params = {"weights": np.array([step], dtype=np.float32)}
-            store.consider(step, val_loss=val,
-                           save=lambda directory: save_validation_weights(directory, params, data))
+            def capture(step=step):
+                host_params = {"weights": np.asarray([step], dtype=np.float32)}
+                return lambda directory: save_validation_weights(directory, host_params, data)
+
+            deferred.consider(
+                step, val_loss=val, capture=capture, save_now=lambda _: pytest.fail("Unexpected immediate save"))
+        assert deferred.flush() == 1
         for step in (5, 10, 15):
             manager.save(step, items={
                 "params": {"params": {"weights": np.asarray([step], dtype=np.float32)}},
@@ -107,5 +113,6 @@ def test_validation_archives_restore_weights_and_keep_two_resumable_steps_with_n
             with ocp.PyTreeCheckpointer() as checkpointer:
                 weights = checkpointer.restore(path / "params")
                 assert weights["params"]["weights"].tolist() == [float(step)]
+            assert model.restore_params(path / "params")["weights"].tolist() == [float(step)]
     finally:
         manager.close()

@@ -99,3 +99,77 @@ def test_policy_does_not_change_existing_legacy_runs_on_resume(tmp_path):
     for changed in ({"limit": 4}, {"suite": True}, {"validation": False}):
         with pytest.raises(ValueError, match="original validation setup"):
             retention.retention_limit(fresh, resume=True, **{**settings, **changed})
+
+
+def test_deferred_saves_the_exact_minimum_once_per_save_window(tmp_path):
+    store = retention.ValidationRetention(tmp_path, 3)
+    buffered = retention.DeferredValidationRetention(store)
+    writes = []
+
+    def save(step, directory):
+        writes.append(step)
+        write_weights(directory)
+
+    def offer(step, loss):
+        def capture():
+            return lambda directory: save(step, directory)
+
+        return buffered.consider(
+            step, val_loss=loss, capture=capture,
+            save_now=lambda _: pytest.fail("Unexpected synchronous save"),
+        )
+
+    assert offer(11000, 0.6) == "buffered"
+    assert offer(12000, 0.5) == "buffered"
+    assert offer(13000, 0.4) == "buffered"
+    assert offer(14000, 0.45) is None
+    assert offer(15000, 0.4) is None
+    assert writes == [] and winners(store) == {}
+    assert buffered.flush() == 13000
+    assert buffered.flush() is None
+    assert writes == [13000] and winners(store) == {"val_loss": 13000}
+    assert offer(16000, 0.45) is None
+    assert buffered.flush() is None
+
+
+def test_deferred_fallback_preserves_the_exact_best_without_a_host_copy(tmp_path):
+    store = retention.ValidationRetention(tmp_path, 3)
+    buffered = retention.DeferredValidationRetention(store)
+    assert buffered.consider(13, val_loss=.2, capture=lambda: write_weights, save_now=write_weights) == "buffered"
+    # No memory headroom (or current eval is the regular save boundary).
+    assert buffered.consider(14, val_loss=.1, capture=lambda: None, save_now=write_weights) == "saved"
+    assert winners(store) == {"val_loss": 14}
+    assert buffered.flush() is None
+
+
+def test_unflushed_candidate_is_not_reported_as_durable_after_restart(tmp_path):
+    store = retention.ValidationRetention(tmp_path, 3)
+    buffered = retention.DeferredValidationRetention(store)
+    store.consider(10, val_loss=.3, save=write_weights)
+    assert buffered.consider(13, val_loss=.2, capture=lambda: write_weights, save_now=write_weights) == "buffered"
+    assert winners(retention.ValidationRetention(tmp_path, 3)) == {"val_loss": 10}
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_host_snapshot_budget_honors_parent_cgroup_limit(tmp_path, version):
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "meminfo").write_text("MemAvailable: 33554432 kB\n")
+    cgroup = tmp_path / "cgroup"
+    limit, usage = ("memory.limit_in_bytes", "memory.usage_in_bytes") if version == 1 else ("memory.max", "memory.current")
+    root = cgroup / "memory" if version == 1 else cgroup
+    parent = root / "user"
+    worker = parent / "worker"
+    worker.mkdir(parents=True)
+    membership = "5:memory" if version == 1 else "0:"
+    (proc / "self" / "cgroup").write_text(f"{membership}:/user/worker\n")
+    (worker / limit).write_text(str(32 << 30))
+    (worker / usage).write_text(str(2 << 30))
+    (parent / limit).write_text(str(8 << 30))
+    (parent / usage).write_text(str(6 << 30))
+    kwargs = {"proc_root": proc, "cgroup_root": cgroup}
+    assert not retention.host_snapshot_fits(2 << 30, **kwargs)
+    (parent / limit).write_text(str(20 << 30))
+    assert retention.host_snapshot_fits(2 << 30, **kwargs)
+    (worker / usage).unlink()
+    assert not retention.host_snapshot_fits(2 << 30, **kwargs)
