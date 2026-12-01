@@ -1,0 +1,13 @@
+# v0.3.3 reads the current LeRobot v2.1 recordings directly.
+lerobot[smolvla]==0.3.3
+torch==2.6.0
+torchvision==0.21.0
+transformers==4.51.3
+numpy==1.26.4
+av==14.4.0
+datasets==3.6.0
+pyarrow==20.0.0
+huggingface-hub==0.35.3
+safetensors==0.5.3
+msgpack==1.1.0
+websockets==15.0.1

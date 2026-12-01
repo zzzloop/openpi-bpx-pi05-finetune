@@ -1,0 +1,108 @@
+"""CPU-only dataset/transport checks. Never connect to a robot or download a model."""
+
+import asyncio
+import json
+import zlib
+
+import numpy as np
+import pytest
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+
+from openpi.policies import bpx_constants as bpx
+from openpi.serving.websocket_policy_server import WebsocketPolicyServer
+from openpi.training.validation_split import inventory
+from openpi_client import msgpack_numpy
+from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON, STATE, inspect_release, normalization
+from smolvla_bpx.policy import decode_observation, encode_actions
+
+
+def _obs():
+    return {
+        "qpos": np.linspace(-0.04, 0.04, num=23, dtype=np.float32),
+        "images": {name: np.full((8, 12, 3), 64 * index, dtype=np.uint8)
+                   for index, name in enumerate(CAMERAS, 1)},
+        "prompt": "Pick up the blue block with the right arm.",
+    }
+
+
+def test_inputs_and_absolute_action_contract():
+    raw = _obs()
+    batch = decode_observation(raw)
+    assert batch["task"] == [raw["prompt"]]
+    assert np.array_equal(batch[STATE], bpx.to_effective_joints(raw["qpos"]))
+    for i, key in enumerate(CAMERAS.values(), 1):
+        assert batch[key].shape == (3, 8, 12)
+        assert batch[key][0, 0, 0] == np.float32(i * 64 / 255)
+    action = np.broadcast_to(batch[STATE], (HORIZON, 18))
+    wire = encode_actions(action)
+    assert wire.shape == (30, 23)
+    np.testing.assert_array_equal(wire[:, :3], 0)
+    np.testing.assert_array_equal(wire[:, 10], wire[:, 11])
+    np.testing.assert_array_equal(wire[:, 19], wire[:, 20])
+    np.testing.assert_array_equal(bpx.to_effective_joints(wire), action)
+
+
+def test_no_malformed_actions_or_inputs():
+    for action in (np.ones((50, 18)), np.ones((30, 32)), np.full((30, 18), np.nan)):
+        with pytest.raises(ValueError, match="invalid BPX actions"):
+            encode_actions(action)
+    raw = _obs()
+    raw["qpos"][3] = np.nan
+    with pytest.raises(ValueError, match="finite BPX qpos"):
+        decode_observation(raw)
+    raw = _obs()
+    raw["images"]["left_wrist"] = np.ones((12, 12, 3), np.float32) * 255
+    with pytest.raises(ValueError, match="Expected uint8"):
+        decode_observation(raw)
+
+
+def test_websocket_matches_existing_handshake_and_compression():
+    class Policy:
+        def infer(self, obs):
+            batch = decode_observation(obs)
+            return {"actions": encode_actions(np.repeat(batch[STATE][None, :], HORIZON, axis=0))}
+
+    async def query():
+        metadata = {"action_horizon": HORIZON, "raw_action_dim": bpx.BPX_RAW_DIM, "effective_action_dim": 18}
+        policy = WebsocketPolicyServer(Policy(), metadata=metadata)
+        async with serve(policy._handler, "127.0.0.1", 0, compression=None) as server:
+            port = server.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
+                hello = msgpack_numpy.unpackb(await ws.recv())
+                assert hello["action_horizon"] == 30 and hello["request_compression"] == "zlib-v1"
+                await ws.send(b"BPXZ1" + zlib.compress(msgpack_numpy.packb(_obs())))
+                response = msgpack_numpy.unpackb(await ws.recv())
+                assert response["actions"].shape == (30, 23)
+                assert response["server_timing"]["infer_ms"] >= 0
+
+    asyncio.run(asyncio.wait_for(query(), timeout=5))
+
+
+def test_split_binding_and_normalization(tmp_path):
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    vec = {"dtype": "float32", "shape": [18], "names": list(bpx.BPX_EFFECTIVE_JOINT_NAMES)}
+    features = {STATE: vec, ACTION: vec, **{
+        f"observation.images.{key}": {"dtype": "video", "shape": list(bpx.BPX_SOURCE_IMAGE_SHAPE)} for key in CAMERAS
+    }}
+    (meta / "info.json").write_text(json.dumps(
+        {"codebase_version": "v2.1", "robot_type": "bpx_v1", "fps": 30, "features": features, "total_episodes": 2}))
+    (meta / "episodes.jsonl").write_text("\n".join(
+        json.dumps({"episode_index": index, "length": 70, "tasks": ["Pick up the blue block."]}) for index in range(2)))
+    _, sha = inventory(tmp_path)
+    split = tmp_path / "validation_split.json"
+    split.write_text(json.dumps({"schema_version": 1, "train_episodes": [0], "validation_episodes": [1],
+                                 "groups": ["a", "b"], "metadata_sha256": sha}))
+    assert inspect_release(tmp_path, split, verify_files=False).split["train_episodes"] == [0]
+    with pytest.raises(FileNotFoundError):
+        inspect_release(tmp_path, split)
+    (meta / "info.json").write_text((meta / "info.json").read_text() + "\n")
+    with pytest.raises(ValueError, match="does not match"):
+        inspect_release(tmp_path, split, verify_files=False)
+
+    stats = {key: {"mean": np.zeros(18), "std": np.ones(18)} for key in (STATE, ACTION)}
+    assert normalization(stats)[ACTION]["std"].dtype == np.float32
+    stats[ACTION]["std"][15] = np.nan
+    with pytest.raises(ValueError, match="Invalid normalization"):
+        normalization(stats)
