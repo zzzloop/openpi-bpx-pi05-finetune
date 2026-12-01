@@ -87,9 +87,9 @@ def test_validation_archives_restore_weights_and_keep_two_resumable_steps_with_n
     stats = {"state": normalize.NormStats(mean=np.array([0.0]), std=np.array([1.0]))}
     data = SimpleNamespace(data_config=lambda: SimpleNamespace(asset_id="bpx/fixture", norm_stats=stats))
     try:
-        for step, val, train in [(1, 0.1, 0.03), (4, 0.4, 0.39)]:
+        for step, val in [(1, 0.1), (4, 0.4)]:
             params = {"weights": np.array([step], dtype=np.float32)}
-            store.consider(step, val_loss=val, train_loss=train,
+            store.consider(step, val_loss=val,
                            save=lambda directory: save_validation_weights(directory, params, data))
         for step in (5, 10, 15):
             manager.save(step, items={
@@ -100,7 +100,7 @@ def test_validation_archives_restore_weights_and_keep_two_resumable_steps_with_n
             manager.wait_until_finished()
         assert sorted(manager.all_steps()) == [10, 15]
         archives = validation_retention.retained_archives(store.root)
-        assert sorted(step for _, step, _ in archives) == [1, 4]
+        assert [step for _, step, _ in archives] == [1]
         for path, step, _ in archives:
             assert not (path / "train_state").exists()
             assert (path / "assets/bpx/fixture/norm_stats.json").is_file()

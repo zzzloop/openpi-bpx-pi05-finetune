@@ -202,14 +202,13 @@ def _checkpoints(checkpoint_root: pathlib.Path) -> list[dict[str, str | int]]:
                             "experiment_name": step_dir.parents[1].name+" / SELECTED",
                             "step": int(step_dir.name), "path": str(step_dir.resolve()),
                             "source_root": str(checkpoint_root)})
-    labels = {"val_loss": "最佳验证 Loss", "val_train_ratio": "最佳验证/训练 Loss 比值"}
     for index in checkpoint_root.glob(f"*/*/{validation_retention.DIRECTORY}/{validation_retention.INDEX}"):
         try:
             archives = validation_retention.retained_archives(index.parent)
         except (OSError, ValueError):
             continue  # One incomplete or corrupt run must not break the model picker.
         for directory, step, slots in archives:
-            label = " + ".join(labels[key] for key in slots)
+            label = "最佳验证 Loss" if "val_loss" in slots else "旧版归档（比值策略已停用）"
             records.append({"config_name": directory.parents[2].name,
                             "experiment_name": f"{directory.parents[1].name} / {label}",
                             "step": step, "path": str(directory.resolve()), "source_root": str(checkpoint_root)})

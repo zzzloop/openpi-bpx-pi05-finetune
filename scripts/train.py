@@ -439,7 +439,7 @@ def main(config: _config.TrainConfig):
     if validation_limit is not None:
         best_validation = _validation_retention.ValidationRetention(run_dir, validation_limit)
         logging.info("Checkpoint retention: total <= %d after saves; latest resumable=%d, "
-                     "best validation loss + best validation/train-reference ratio (weights only)",
+                     "one lowest raw validation loss (weights only)",
                      validation_limit, ordinary_keep)
     elif config.checkpoint_limit is not None:
         logging.info("Checkpoint retention: total <= %d after save/selection; latest resumable=%d, "
@@ -557,10 +557,9 @@ def main(config: _config.TrainConfig):
                 checkpoint_manager.wait_until_finished()
                 _checkpoints.save_validation_weights(directory, params, data_loader)
 
-            best_slots = best_validation.consider(step, val_loss=val_loss, train_loss=train_loss, save=save_best)
-            if best_slots:
-                logging.info("Saved validation checkpoint step %d: %s", step, ", ".join(best_slots))
-            checkpoint_saved = bool(best_slots)
+            checkpoint_saved = best_validation.consider(step, val_loss=val_loss, save=save_best)
+            if checkpoint_saved:
+                logging.info("Saved best validation checkpoint step %d (validation loss %.8g)", step, val_loss)
         else:
             checkpoint_saved = selector is None and (
                 (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1
