@@ -98,11 +98,7 @@ def save_state(
     step: int,
 ):
     def save_assets(directory: epath.Path):
-        # Save the normalization stats.
-        data_config = data_loader.data_config()
-        norm_stats = data_config.norm_stats
-        if norm_stats is not None and data_config.asset_id is not None:
-            _normalize.save(directory / data_config.asset_id, norm_stats)
+        _save_assets(directory, data_loader)
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():
@@ -113,6 +109,22 @@ def save_state(
         "params": {"params": params},
     }
     checkpoint_manager.save(step, items)
+
+
+def _save_assets(directory: epath.Path, data_loader: _data_loader.DataLoader) -> None:
+    data_config = data_loader.data_config()
+    if data_config.norm_stats is not None and data_config.asset_id is not None:
+        _normalize.save(directory / data_config.asset_id, data_config.norm_stats)
+
+
+def save_validation_weights(directory, params: at.Params, data_loader: _data_loader.DataLoader) -> None:
+    """Archive the parameter tree used in evaluation, not necessarily the EMA tree."""
+    directory = epath.Path(directory)
+    assets = directory / "assets"
+    assets.mkdir()
+    _save_assets(assets, data_loader)
+    with ocp.PyTreeCheckpointer() as checkpointer:
+        checkpointer.save(directory / "params", args=ocp.args.PyTreeSave({"params": params}))
 
 
 def restore_state(

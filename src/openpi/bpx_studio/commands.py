@@ -266,6 +266,10 @@ def build_train(values: Mapping[str, object]) -> CommandSpec:
     if wandb_mode not in {"offline", "online", "disabled"}:
         raise ValueError("W&B 模式只能是 offline、online 或 disabled")
     experiment_dir = checkpoint_root / config / experiment
+    if (mode == "overwrite" and not smoke and checkpoint_limit is not None and checkpoint_limit < 3
+            and str(values.get("validation_manifest", "")).strip()
+            and not str(values.get("selection_suite", "")).strip()):
+        raise ValueError("启用验证并使用 Loss 保留策略时，上限至少为 3：两个最优权重名额 + 一个可续训名额")
     if not smoke and checkpoint_root == pathlib.Path(CHECKPOINT_ROOT).resolve() and not checkpoint_root.is_dir():
         raise ValueError(f"新 checkpoint 目录不存在；请先确认数据盘已挂载并创建目录: {checkpoint_root}")
     if mode == "resume" and not experiment_dir.is_dir():

@@ -1,11 +1,15 @@
 """Server-only retention regressions; tiny arrays, no model/data conversion."""
 import pathlib
+from types import SimpleNamespace
 
 import numpy as np
+import orbax.checkpoint as ocp
 import pytest
 
+from openpi.shared import normalize
+from openpi.training import validation_retention
 from openpi.training.checkpoint_selection import SelectionHistory
-from openpi.training.checkpoints import initialize_checkpoint_dir, retention_budget
+from openpi.training.checkpoints import initialize_checkpoint_dir, retention_budget, save_validation_weights
 
 
 @pytest.mark.parametrize(
@@ -70,5 +74,38 @@ def test_actual_orbax_saves_and_archives_share_total_three_budget(tmp_path, monk
         else:
             assert sorted(manager.all_steps()) == [15, 20, 25]
         assert (old_run / "do_not_touch").read_text() == "old experiment"
+    finally:
+        manager.close()
+
+
+def test_validation_archives_restore_weights_and_keep_two_resumable_steps_with_n_four(tmp_path):
+    run = tmp_path / "run"
+    limit = validation_retention.retention_limit(run, limit=4, validation=True, suite=False, resume=False)
+    manager, _ = initialize_checkpoint_dir(
+        run, keep_period=5, overwrite=False, resume=False, checkpoint_limit=limit - 2)
+    store = validation_retention.ValidationRetention(run, limit)
+    stats = {"state": normalize.NormStats(mean=np.array([0.0]), std=np.array([1.0]))}
+    data = SimpleNamespace(data_config=lambda: SimpleNamespace(asset_id="bpx/fixture", norm_stats=stats))
+    try:
+        for step, val, train in [(1, 0.1, 0.03), (4, 0.4, 0.39)]:
+            params = {"weights": np.array([step], dtype=np.float32)}
+            store.consider(step, val_loss=val, train_loss=train,
+                           save=lambda directory: save_validation_weights(directory, params, data))
+        for step in (5, 10, 15):
+            manager.save(step, items={
+                "params": {"params": {"weights": np.asarray([step], dtype=np.float32)}},
+                "train_state": {"step": np.asarray(step)},
+                "assets": lambda directory: (directory / "fixture.txt").write_text("normalization"),
+            })
+            manager.wait_until_finished()
+        assert sorted(manager.all_steps()) == [10, 15]
+        archives = validation_retention.retained_archives(store.root)
+        assert sorted(step for _, step, _ in archives) == [1, 4]
+        for path, step, _ in archives:
+            assert not (path / "train_state").exists()
+            assert (path / "assets/bpx/fixture/norm_stats.json").is_file()
+            with ocp.PyTreeCheckpointer() as checkpointer:
+                weights = checkpointer.restore(path / "params")
+                assert weights["params"]["weights"].tolist() == [float(step)]
     finally:
         manager.close()

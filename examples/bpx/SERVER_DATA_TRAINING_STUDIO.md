@@ -101,7 +101,7 @@ Studio为**归一化子进程**设置`JAX_PLATFORMS=cpu`与空的`CUDA_VISIBLE_D
 
 仪表盘训练默认设置**子进程** `WANDB_MODE=offline`，不让可选的云端日志连接阻塞训练。模型训练页可选“离线记录 / 在线同步 / 关闭 W&B 记录”；在线模式需要用户明确选择，并自行具备服务权限和可用网络。API 未传该字段的旧页面/客户端同样默认离线；不改系统、父进程或其他项目的 W&B 设置，不修改已有 API key。
 
-`WANDB_DIR` 指向当前实验的 checkpoint 根目录（Orbax 在 W&B 初始化前创建），新实验默认日志位于 `/data/zk_ws/pi05_checkpoints/<config>/<experiment>/wandb/`，不继续往代码目录或 `/home` 累积 W&B run 图像/日志。工作台原有 `monitoring/` 下的训练/验证 Loss、JSONL、CSV、图表、选模依据及最多3个模型策略独立保留。切换 W&B 模式不更改训练损失、数据、统计、GPU、batch/FSDP、保存频率或优化器。
+`WANDB_DIR` 指向当前实验的 checkpoint 根目录（Orbax 在 W&B 初始化前创建），新实验默认日志位于 `/data/zk_ws/pi05_checkpoints/<config>/<experiment>/wandb/`，不继续往代码目录或 `/home` 累积 W&B run 图像/日志。工作台原有 `monitoring/` 下的训练/验证 Loss、JSONL、CSV、图表和选模依据独立保留。切换 W&B 模式不更改训练损失、数据、统计、GPU、batch/FSDP、保存频率或优化器。
 
 2026-10-31 的日志已在启动约8秒后越过 GPU 初始化、创建 Orbax 管理器，随后在 `init_wandb → wandb.init` 得到 `failed to upsert bucket: 403 Forbidden`。这是云端请求拒绝，不是数据损坏或显存不足；403 的具体网络/账号/权限原因仅凭该日志不能区分。离线模式是解除云端依赖，不声称修好了云端授权。
 
@@ -280,5 +280,13 @@ episode_000000.hdf5
 ## 训练与续训约束
 
 控制台最终调用仓库原生 `scripts/train.py`，不会另写训练实现。新实验使用 `overwrite`；中断续训使用 `resume`。续训时 config、实验名、checkpoint 根目录、batch、FSDP 设备数、保存间隔和长期保留间隔必须与原实验一致，训练总 steps 可以增加。
+
+### Checkpoint 总保留上限
+
+新实验填写「启用的划分清单」，将「启用的选模 Suite」留空，并设置总保留上限 `N ≥ 3`。每次固定评估后独立判断两个指标：验证 Loss 最低、验证 Loss ÷ 固定训练参考 Loss 最低。刷新任意一项即写出该次实际评估的权重和归一化资产，不等普通保存步；同时刷新两项只写一次。训练参考 Loss 为零时不比较比值。推理页会列出两个指标标签，同一份权重可能带两个标签。
+
+另外保留最近 `N−2` 个完整续训点，仍按原保存间隔和最终步保存。最优权重可用于推理或作为新微调的初始化，但不包含优化器，不能用来断点续训。两项最优及其路径记录在实验目录的 `validation_checkpoints/index.json`。替换时先写成功再清理旧归档，因此要预留一次额外写入空间。最低比值不等于最低验证误差或最佳实机表现。
+
+未启用固定验证时，继续保留最近 `N` 个；明确填写选模 Suite 时，沿用独立的原多指标候选策略。已启动的任务不热更新，旧策略的实验续训不自动迁移，也不能从历史 Loss 曲线找回未保存的权重。
 
 任务在独立进程中运行，关闭网页不会停止任务；任务命令、环境变量、日志和训练指标保存在 `/scratch/bpx_datasets/dashboard_state/server_jobs`。同一时间只允许一个重任务，避免两次训练或数据写入互相争抢资源。

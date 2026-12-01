@@ -37,6 +37,7 @@ from openpi.bpx_studio.spike_viewer import load_spike_trace
 from openpi.bpx_studio.spike_viewer import summarize_spike_report
 from openpi.shared.bpx_paths import CHECKPOINT_ROOT
 from openpi.training import bpx_counterfactual
+from openpi.training import validation_retention
 
 DEFAULT_DATA_ROOT = pathlib.Path("/scratch/bpx_datasets")
 DEFAULT_CONFIG_NAME = "pi05_bpx_full_low_mem_multitask_v2"
@@ -201,6 +202,17 @@ def _checkpoints(checkpoint_root: pathlib.Path) -> list[dict[str, str | int]]:
                             "experiment_name": step_dir.parents[1].name+" / SELECTED",
                             "step": int(step_dir.name), "path": str(step_dir.resolve()),
                             "source_root": str(checkpoint_root)})
+    labels = {"val_loss": "最佳验证 Loss", "val_train_ratio": "最佳验证/训练 Loss 比值"}
+    for index in checkpoint_root.glob(f"*/*/{validation_retention.DIRECTORY}/{validation_retention.INDEX}"):
+        try:
+            archives = validation_retention.retained_archives(index.parent)
+        except (OSError, ValueError):
+            continue  # One incomplete or corrupt run must not break the model picker.
+        for directory, step, slots in archives:
+            label = " + ".join(labels[key] for key in slots)
+            records.append({"config_name": directory.parents[2].name,
+                            "experiment_name": f"{directory.parents[1].name} / {label}",
+                            "step": step, "path": str(directory.resolve()), "source_root": str(checkpoint_root)})
     return _sort_checkpoints(records)
 
 

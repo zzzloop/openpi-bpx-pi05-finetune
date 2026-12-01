@@ -35,6 +35,7 @@ import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
 import openpi.training.validation as _validation
+import openpi.training.validation_retention as _validation_retention
 import openpi.training.validation_split as _validation_split
 import openpi.training.checkpoint_selection as _selection
 import openpi.training.selection_probes as _selection_probes
@@ -405,12 +406,20 @@ def main(config: _config.TrainConfig):
         _run_stage2_smoke(config, init_rng, train_rng, mesh, data_sharding, replicated_sharding)
         return
 
+    run_dir = pathlib.Path(config.checkpoint_dir)
+    validation_limit = _validation_retention.retention_limit(
+        run_dir, limit=config.checkpoint_limit, validation=bool(config.validation_manifest),
+        suite=bool(config.selection_suite), resume=config.resume,
+    )
+    if validation_limit is not None and jax.process_count() != 1:
+        raise NotImplementedError("Validation checkpoint retention supports one host with FSDP, not multi-host")
+    latest_limit = validation_limit - 2 if validation_limit is not None else config.checkpoint_limit
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
         keep_period=config.keep_period,
         overwrite=config.overwrite and stage2 is None,
         resume=config.resume,
-        checkpoint_limit=config.checkpoint_limit,
+        checkpoint_limit=latest_limit,
         selection_keep=config.selection_keep if config.selection_suite else None,
     )
     if stage2_protocol:
@@ -424,9 +433,15 @@ def main(config: _config.TrainConfig):
         logging.info("BPX Stage-2: %s; global batch=%d, FSDP=%d, init=%s",
                      stage2, config.batch_size, config.fsdp_devices, protocol["initial_checkpoint"])
     ordinary_keep, _, archive_keep = _checkpoints.retention_budget(
-        config.checkpoint_limit, config.keep_period, config.selection_keep if config.selection_suite else None,
+        latest_limit, config.keep_period, config.selection_keep if config.selection_suite else None,
     )
-    if config.checkpoint_limit is not None:
+    best_validation = None
+    if validation_limit is not None:
+        best_validation = _validation_retention.ValidationRetention(run_dir, validation_limit)
+        logging.info("Checkpoint retention: total <= %d after saves; latest resumable=%d, "
+                     "best validation loss + best validation/train-reference ratio (weights only)",
+                     validation_limit, ordinary_keep)
+    elif config.checkpoint_limit is not None:
         logging.info("Checkpoint retention: total <= %d after save/selection; latest resumable=%d, "
                      "selected archives <= %d; keep_period disabled (save_interval unchanged)",
                      config.checkpoint_limit, ordinary_keep, archive_keep or 0)
@@ -524,6 +539,7 @@ def main(config: _config.TrainConfig):
 
     def run_evaluation(step):
         started = time.monotonic()
+        params = train_state.ema_params if selector is not None and train_state.ema_params is not None else train_state.params
         results = {}
         for split, batches in evaluation_batches.items():
             def evaluate(index, host_batch):
@@ -531,16 +547,27 @@ def main(config: _config.TrainConfig):
                 device_batch = jax.tree.map(
                     lambda x: jax.make_array_from_process_local_data(data_sharding, x), host_batch)
                 with sharding.set_mesh(mesh):
-                    params = (train_state.ema_params if train_state.ema_params is not None else train_state.params) if selector is not None else train_state.params
                     return jax.device_get(peval(params, key, device_batch))
             results[split] = _validation.evaluate_batches(batches, evaluate)
         train_loss, train_se = results["train_reference"]
         val_loss, val_se = results["validation"]
+        evaluation_seconds = time.monotonic() - started
+        if best_validation is not None:
+            def save_best(directory):
+                checkpoint_manager.wait_until_finished()
+                _checkpoints.save_validation_weights(directory, params, data_loader)
+
+            best_slots = best_validation.consider(step, val_loss=val_loss, train_loss=train_loss, save=save_best)
+            if best_slots:
+                logging.info("Saved validation checkpoint step %d: %s", step, ", ".join(best_slots))
+            checkpoint_saved = bool(best_slots)
+        else:
+            checkpoint_saved = selector is None and (
+                (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1
+            )
         record = evaluation_history.append(
             step, train_loss, val_loss, train_stderr=train_se, val_stderr=val_se,
-            seconds=time.monotonic() - started,
-            checkpoint_saved=False if selector is not None else ((step % config.save_interval == 0 and step > start_step)
-                              or step == config.num_train_steps - 1))
+            seconds=evaluation_seconds, checkpoint_saved=checkpoint_saved)
         return {key: value for key, value in record.items()
                 if key in ("train_eval_loss", "val_loss", "generalization_gap", "val_stderr",
                            "best_validation_step", "best_validation_loss", "overfit_warning", "evaluation_seconds")}

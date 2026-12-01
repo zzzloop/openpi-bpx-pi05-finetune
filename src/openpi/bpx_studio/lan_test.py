@@ -80,16 +80,23 @@ def test_checkpoint_discovery_merges_disks_without_repointing_initial_weights(tm
 
         new = checkpoint(new_root / relative)
         selected = checkpoint(new_root / config / "exp" / "selected_checkpoints" / "200", selected=True)
+        best = api.validation_retention.ValidationRetention(new_root / config / "exp", 3)
+        best.consider(13000, val_loss=0.02, train_loss=0.01, save=lambda path: checkpoint(path))
+        archive, step, slots = api.validation_retention.retained_archives(best.root)[0]
+        assert step == 13000 and len(slots) == 2
+        checkpoint(best.root / ("14000-" + "a" * 32))  # Never published.
         (new_root / config / "exp" / "300.orbax-checkpoint-tmp" / "params").mkdir(parents=True)
         records = client.get("/api/checkpoints", params={"checkpoint_root": str(new_root)}).json()
-        assert len(records) == 3
+        assert len(records) == 4
         assert {r["path"]: r["source_root"] for r in records} == {
-            new: str(new_root), selected: str(new_root), old: str(old_root),
+            new: str(new_root), selected: str(new_root), old: str(old_root), str(archive): str(new_root),
         }
+        label = next(r["experiment_name"] for r in records if r["path"] == str(archive))
+        assert "最佳验证 Loss + 最佳验证/训练 Loss 比值" in label
         records = client.get("/api/checkpoints", params={"checkpoint_root": str(custom_root)}).json()
-        assert {r["path"] for r in records} == {new, selected, old, extra}
+        assert {r["path"] for r in records} == {new, selected, old, extra, str(archive)}
         assert client.get("/api/next-experiment").json()["experiment_name"].endswith("v002")
-        for path in (new, old, selected):
+        for path in (new, old, selected, str(archive)):
             for zero_state in (False, True):
                 response = client.post("/api/jobs/serve", json={"openpi_root": str(project), "config_name": config,
                                       "checkpoint_dir": path, "bpx_zero_state": zero_state})
