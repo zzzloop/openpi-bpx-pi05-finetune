@@ -414,6 +414,8 @@ def main(config: _config.TrainConfig):
     if validation_limit is not None and jax.process_count() != 1:
         raise NotImplementedError("Validation checkpoint retention supports one host with FSDP, not multi-host")
     latest_limit = validation_limit - 2 if validation_limit is not None else config.checkpoint_limit
+    pinned_step = (_validation_retention.pinned_checkpoint_step(run_dir, resume=config.resume)
+                   if validation_limit is not None else None)
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
         keep_period=config.keep_period,
@@ -421,6 +423,7 @@ def main(config: _config.TrainConfig):
         resume=config.resume,
         checkpoint_limit=latest_limit,
         selection_keep=config.selection_keep if config.selection_suite else None,
+        pinned_step=pinned_step,
     )
     if stage2_protocol:
         path, protocol = stage2_protocol
@@ -440,8 +443,9 @@ def main(config: _config.TrainConfig):
         best_validation = _validation_retention.DeferredValidationRetention(
             _validation_retention.ValidationRetention(run_dir, validation_limit))
         logging.info("Checkpoint retention: total <= %d after saves; latest resumable=%d, "
-                     "one lowest raw validation loss (weights only, buffered until normal save if host memory allows)",
-                     validation_limit, ordinary_keep)
+                     "pinned resumable step=%s, one lowest raw validation loss "
+                     "(weights only, buffered until save if host memory allows)",
+                     validation_limit, ordinary_keep, pinned_step)
     elif config.checkpoint_limit is not None:
         logging.info("Checkpoint retention: total <= %d after save/selection; latest resumable=%d, "
                      "selected archives <= %d; keep_period disabled (save_interval unchanged)",
@@ -493,6 +497,9 @@ def main(config: _config.TrainConfig):
     ptrain_step = _compile_train_step(config, train_state_sharding, data_sharding, replicated_sharding)
 
     start_step = int(train_state.step)
+    if pinned_step is not None and start_step > pinned_step and pinned_step not in checkpoint_manager.all_steps():
+        logging.warning("Resume is past step %d and its checkpoint is missing; it cannot be recreated from a later step",
+                        pinned_step)
     if monitor is not None:
         monitor.prepare_resume(start_step)
     pbar = tqdm.tqdm(
@@ -734,7 +741,10 @@ def main(config: _config.TrainConfig):
             last_completed_step = step
             infos.append(info)
             final = step == config.num_train_steps - 1
-            save_boundary = (step % config.save_interval == 0 and step > start_step) or final
+            save_boundary = _validation_retention.should_save_full_checkpoint(
+                step, start_step=start_step, final_step=config.num_train_steps - 1,
+                interval=config.save_interval, pinned_step=pinned_step,
+            )
             if step % config.log_interval == 0 or (best_validation is not None and final):
                 flush_metrics(step, last_trained_batch, final=final, save_boundary=save_boundary)
             batch = next(data_iter)
@@ -744,6 +754,9 @@ def main(config: _config.TrainConfig):
                 if selector and infos:
                     flush_metrics(step, last_trained_batch, final=step == config.num_train_steps-1)
                 _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+                if step == pinned_step:
+                    checkpoint_manager.wait_until_finished()
+                    logging.info("Saved pinned full checkpoint at step %d; later saves will keep it", step)
                 if selector:
                     checkpoint_manager.wait_until_finished()
                     try:

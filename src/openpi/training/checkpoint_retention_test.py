@@ -116,3 +116,41 @@ def test_validation_archives_restore_weights_and_keep_two_resumable_steps_with_n
             assert model.restore_params(path / "params")["weights"].tolist() == [float(step)]
     finally:
         manager.close()
+
+
+def test_pinned_15000_full_checkpoint_survives_rotation_and_resume(tmp_path):
+    run = tmp_path / "run"
+    options = dict(keep_period=15000, overwrite=False, checkpoint_limit=1, pinned_step=15000)
+
+    def save(manager, step):
+        manager.save(step, items={
+            "params": {"params": {"weights": np.asarray([step], dtype=np.float32)}},
+            "train_state": {"step": np.asarray(step)},
+            "assets": lambda directory: (directory / "fixture.txt").write_text("normalization"),
+        })
+        manager.wait_until_finished()
+
+    manager, resuming = initialize_checkpoint_dir(run, resume=False, **options)
+    assert not resuming
+    try:
+        best = validation_retention.ValidationRetention(run, 3)
+        stats = {"state": normalize.NormStats(mean=np.array([0.0]), std=np.array([1.0]))}
+        data = SimpleNamespace(data_config=lambda: SimpleNamespace(asset_id="bpx/fixture", norm_stats=stats))
+        assert best.consider(8000, val_loss=0.1, save=lambda directory: save_validation_weights(
+            directory, {"weights": np.array([8000], dtype=np.float32)}, data))
+        for step in (10000, 15000, 20000, 30000, 35000):
+            save(manager, step)
+        assert sorted(manager.all_steps()) == [15000, 35000]
+        assert [step for _, step, _ in validation_retention.retained_archives(best.root)] == [8000]
+        assert (run / "15000/train_state").is_dir()
+    finally:
+        manager.close()
+
+    manager, resuming = initialize_checkpoint_dir(run, resume=True, **options)
+    assert resuming
+    try:
+        assert manager.latest_step() == 35000
+        save(manager, 40000)
+        assert sorted(manager.all_steps()) == [15000, 40000]
+    finally:
+        manager.close()

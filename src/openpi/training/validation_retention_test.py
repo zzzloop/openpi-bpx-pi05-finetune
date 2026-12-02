@@ -101,6 +101,26 @@ def test_policy_does_not_change_existing_legacy_runs_on_resume(tmp_path):
             retention.retention_limit(fresh, resume=True, **{**settings, **changed})
 
 
+def test_fixed_snapshot_is_saved_even_off_cadence_or_at_resume_start():
+    pin = retention.PINNED_STEP
+    assert pin == 15000
+    options = dict(start_step=pin, final_step=31000, interval=10000, pinned_step=pin)
+    assert retention.should_save_full_checkpoint(pin, **options)
+    assert retention.should_save_full_checkpoint(20000, **options)
+    assert retention.should_save_full_checkpoint(31000, **options)
+    assert not retention.should_save_full_checkpoint(30001, **options)
+    assert not retention.should_save_full_checkpoint(pin, **{**options, "pinned_step": None})
+
+
+def test_pin_adds_only_to_the_raw_validation_policy_not_old_ratio_runs(tmp_path):
+    store = retention.ValidationRetention(tmp_path, 3)
+    assert retention.pinned_checkpoint_step(tmp_path, resume=False) == 15000
+    assert retention.pinned_checkpoint_step(tmp_path, resume=True) == 15000
+    store.index.write_text(json.dumps({**store.state, "version": 1}), encoding="utf-8")
+    assert retention.pinned_checkpoint_step(tmp_path, resume=True) is None
+    assert retention.pinned_checkpoint_step(tmp_path, resume=False) == 15000
+
+
 def test_deferred_saves_the_exact_minimum_once_per_save_window(tmp_path):
     store = retention.ValidationRetention(tmp_path, 3)
     buffered = retention.DeferredValidationRetention(store)

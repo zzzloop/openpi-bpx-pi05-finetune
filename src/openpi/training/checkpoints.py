@@ -25,8 +25,11 @@ def initialize_checkpoint_dir(
     resume: bool,
     checkpoint_limit: int | None = None,
     selection_keep: int | None = None,
+    pinned_step: int | None = None,
 ) -> tuple[ocp.CheckpointManager, bool]:
     max_to_keep, effective_period, _ = retention_budget(checkpoint_limit, keep_period, selection_keep)
+    if pinned_step is not None and (checkpoint_limit is None or selection_keep is not None):
+        raise ValueError("A pinned step requires a finite recent checkpoint budget without Suite selection")
     checkpoint_dir = epath.Path(checkpoint_dir).resolve()
     resuming = False
     if checkpoint_dir.exists():
@@ -54,6 +57,9 @@ def initialize_checkpoint_dir(
         options=ocp.CheckpointManagerOptions(
             max_to_keep=max_to_keep,
             keep_period=effective_period,
+            # In Orbax 0.11.13 this saves a specific older step in addition to
+            # max_to_keep recent steps, without pinning all its multiples.
+            should_keep_fn=(lambda step: step == pinned_step) if pinned_step is not None else None,
             create=False,
             async_options=ocp.AsyncOptions(timeout_secs=7200),
         ),

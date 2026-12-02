@@ -16,6 +16,7 @@ import uuid
 
 DIRECTORY = "validation_checkpoints"
 INDEX = "index.json"
+PINNED_STEP = 15_000
 _MARKER = "validation_best.json"
 _VERSION = 2
 _VERSION_KEYS = {1: {"val_loss", "val_train_ratio"}, _VERSION: {"val_loss"}}
@@ -103,6 +104,20 @@ def retention_limit(run_dir: pathlib.Path, *, limit: int | None, validation: boo
             raise ValueError("Validation retention requires checkpoint_limit >= 3 to keep at least one of the N-2 resumable slots")
         return limit
     return None
+
+
+def pinned_checkpoint_step(run_dir: pathlib.Path, *, resume: bool) -> int | None:
+    """Give the raw-loss policy its free slot; do not change the v1 ratio budget."""
+    root = run_dir / DIRECTORY
+    if resume and (root / INDEX).is_file() and _read_index(root)["version"] == 1:
+        return None
+    return PINNED_STEP
+
+
+def should_save_full_checkpoint(
+    step: int, *, start_step: int, final_step: int, interval: int, pinned_step: int | None
+) -> bool:
+    return step == pinned_step or step == final_step or (step > start_step and step % interval == 0)
 
 
 def retained_archives(root: pathlib.Path):
