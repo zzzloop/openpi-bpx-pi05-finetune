@@ -4,6 +4,8 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 import zlib
 
 import numpy as np
@@ -16,7 +18,7 @@ from openpi.serving.websocket_policy_server import WebsocketPolicyServer
 from openpi.training.validation_split import inventory
 from openpi_client import msgpack_numpy
 from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON, STATE, inspect_release, normalization
-from smolvla_bpx.policy import decode_observation, encode_actions
+from smolvla_bpx.policy import decode_observation, encode_actions, load_policy_config
 
 
 def _obs():
@@ -26,6 +28,37 @@ def _obs():
                    for index, name in enumerate(CAMERAS, 1)},
         "prompt": "Pick up the blue block with the right arm.",
     }
+
+
+def test_config_json_dispatches_type_through_lerobot_registry(tmp_path, monkeypatch):
+    class SmolVLAConfig:
+        from_pretrained = Mock(side_effect=AssertionError("type is not a field of SmolVLAConfig"))
+
+    selected = SmolVLAConfig()
+
+    def parse_registry(source, **options):
+        assert json.loads((source / "config.json").read_text(encoding="utf-8"))["type"] == "smolvla"
+        assert options == {"local_files_only": True, "cli_overrides": ["--device=cuda:0"]}
+        return selected
+
+    loader = Mock(side_effect=parse_registry)
+    monkeypatch.setitem(sys.modules, "lerobot.configs.policies",
+                        SimpleNamespace(PreTrainedConfig=SimpleNamespace(from_pretrained=loader)))
+    monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla.configuration_smolvla",
+                        SimpleNamespace(SmolVLAConfig=SmolVLAConfig))
+    config = tmp_path / "config.json"
+    config.write_text('{"type":"smolvla","device":"cuda"}', encoding="utf-8")
+    assert load_policy_config(tmp_path, "cuda:0") is selected
+    SmolVLAConfig.from_pretrained.assert_not_called()
+    assert '"type":"smolvla"' in config.read_text(encoding="utf-8")
+    loader.side_effect = None
+    loader.return_value = object()
+    with pytest.raises(ValueError, match="Expected a SmolVLA policy config"):
+        load_policy_config(tmp_path, "cuda:0")
+    loader.reset_mock()
+    with pytest.raises(FileNotFoundError, match="Missing local SmolVLA config"):
+        load_policy_config(tmp_path / "not-a-checkpoint", "cuda:0")
+    loader.assert_not_called()
 
 
 def test_inputs_and_absolute_action_contract():

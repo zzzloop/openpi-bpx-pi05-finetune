@@ -23,14 +23,27 @@ def pretrained_assets(root: Path) -> tuple[Path, Path]:
     return root / SUBDIR / "_base" / BASE_REVISION, root / SUBDIR / "_base" / VLM_REVISION
 
 
+def load_policy_config(source: Path, device):
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
+
+    if not (source / "config.json").is_file():
+        raise FileNotFoundError(f"Missing local SmolVLA config: {source / 'config.json'}")
+    # The pinned LeRobot loader needs the registry base for the first pass:
+    # “type” selects SmolVLAConfig, rather than being a field of that subclass.
+    config = PreTrainedConfig.from_pretrained(source, local_files_only=True, cli_overrides=[f"--device={device}"])
+    if not isinstance(config, SmolVLAConfig):
+        raise ValueError(f"Expected a SmolVLA policy config: {source}")
+    return config
+
+
 def make_policy(source: Path, vlm: Path, stats: dict, device, *, warm_start: bool):
     from lerobot.configs.types import FeatureType, PolicyFeature
-    from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
     from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy, load_smolvla
 
     if not (source / "model.safetensors").is_file() or not (vlm / "config.json").is_file():
         raise FileNotFoundError(f"Missing local SmolVLA weights/config or VLM assets: {source}, {vlm}")
-    config = SmolVLAConfig.from_pretrained(source, local_files_only=True, cli_overrides=[f"--device={device}"])
+    config = load_policy_config(source, device)
     # The policy file already contains the VLM weights; instantiate its architecture
     # and tokenizer from the pinned local snapshot rather than reaching the Hub.
     config.vlm_model_name = str(vlm)
