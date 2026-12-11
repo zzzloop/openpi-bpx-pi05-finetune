@@ -1,0 +1,126 @@
+"""Verify the standalone console without model weights, GPUs or a robot."""
+
+from contextlib import closing
+import http.client
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import socket
+import threading
+from unittest.mock import Mock
+
+import pytest
+
+from smolvla_bpx import console
+from smolvla_bpx.policy import CHECKPOINT_META, pretrained_assets
+
+
+def prepared(tmp_path, launcher=Mock):
+    store = tmp_path / "ckpts"
+    base, vlm = pretrained_assets(store)
+    for path in (base / "model.safetensors", vlm / "config.json"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    return console.Controller(store, tmp_path / "release", tmp_path / "logs", popen=launcher())
+
+
+def add_checkpoint(root, experiment="smoke", step="000002"):
+    path = root / experiment / step
+    path.mkdir(parents=True)
+    (path / "config.json").write_text("{}", encoding="utf-8")
+    (path / "model.safetensors").touch()
+    (path / CHECKPOINT_META).write_text(json.dumps(
+        {"schema_version": 1, "action_representation": "bpx_absolute18", "output_shape": [30, 23], "step": int(step)}
+    ), encoding="utf-8")
+    return f"{experiment}/{step}", path
+
+
+def test_console_dispatch_only_runs_the_isolated_cli(tmp_path):
+    controller = prepared(tmp_path)
+    controller._popen.return_value.poll.return_value = None
+    controller.start({"kind": "smoke", "gpu": 2})
+    job = controller.state()["job"]
+    args, = controller._popen.call_args.args
+    assert args[1:4] == ["-u", "-m", "smolvla_bpx.cli"]
+    assert args[args.index("--steps")+1] == "2"
+    assert controller._popen.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "2"
+    assert job["kind"] == "smoke" and job["status"] == "running"
+    assert Path(job["log_path"]).is_file()
+    with pytest.raises(ValueError, match="已有任务"):
+        controller.start({"kind": "check"})
+    with pytest.raises(ValueError, match="没有匹配"):
+        controller.stop({"id": "other"})
+
+
+def test_checkpoint_allowlist_overwrite_and_robot_confirmation(tmp_path, monkeypatch):
+    controller = prepared(tmp_path)
+    key, path = add_checkpoint(controller.root)
+    (path.parent / "000050").mkdir()  # A partial model is never selectable.
+    assert controller.checkpoints() == [key]
+    with pytest.raises(ValueError, match="请选择"):
+        controller._launch_options({"kind": "eval", "checkpoint": "../000002"})
+    with pytest.raises(ValueError, match="已存在"):
+        controller._launch_options({"kind": "train", "name": "smoke"})
+    with pytest.raises(ValueError, match="策略已停用"):
+        controller._launch_options({"kind": "serve", "checkpoint": key})
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        monkeypatch.setattr(console, "POLICY_PORT", occupied.getsockname()[1])
+        with pytest.raises(ValueError, match="23789 不可用"):
+            controller.start({"kind": "serve", "checkpoint": key, "confirm_robot_idle": True})
+        controller._popen.assert_not_called()
+    _, _, args, report = controller._launch_options({"kind": "eval", "checkpoint": key})
+    assert "--output" in args and report.parent == path.parent
+    _, _, args, _ = controller._launch_options({"kind": "serve", "checkpoint": key, "confirm_robot_idle": True})
+    assert args[-4:] == ["--host", "0.0.0.0", "--port", str(console.POLICY_PORT)]
+
+
+def test_stop_targets_only_the_controller_job(tmp_path):
+    controller = prepared(tmp_path)
+    controller._popen.return_value.poll.return_value = None
+    controller.start({"kind": "check"})
+    job = controller.state()["job"]
+    called = threading.Event()
+    signaled = []
+
+    def record_stop(proc):
+        signaled.append(proc)
+        called.set()
+
+    controller._stop_process = record_stop
+    controller.stop({"id": job["id"]})
+    assert called.wait(timeout=2)
+    assert signaled == [controller._popen.return_value]
+    assert controller.state()["job"]["status"] == "stopping"
+
+
+def test_http_isolated_status_and_csrf_guard(tmp_path):
+    controller = prepared(tmp_path)
+    controller._popen.return_value.poll.return_value = 0
+    with ThreadingHTTPServer(("127.0.0.1", 0), console.Requests) as web:
+        web.controller, web.token = controller, "test-token"
+        web.page = (console.HERE / "console.html").read_bytes()
+        server_thread = threading.Thread(target=web.serve_forever, daemon=True)
+        server_thread.start()
+        host = f"127.0.0.1:{web.server_port}"
+
+        def query(method, path, headers=None, body=None):
+            with closing(http.client.HTTPConnection(host, timeout=3)) as client:
+                client.request(method, path, headers=headers or {}, body=body)
+                reply = client.getresponse()
+                return reply.status, reply.read()
+
+        try:
+            code, body = query("GET", "/")
+            assert code == 200 and "SmolVLA 对照控制台" in body.decode()
+            assert query("GET", "/api/state", {"Host": "raw.example"})[0] == 403
+            code, body = query("GET", "/api/state")
+            assert code == 200 and json.loads(body)["token"] == web.token
+            headers = {"Origin": f"http://{host}", "X-Console-Token": web.token}
+            assert query("POST", "/api/start", {}, '{"kind":"check"}')[0] == 403
+            assert query("POST", "/api/start", headers, '{"kind":"check"}')[0] == 202
+            assert controller.state()["job"]["status"] == "completed"
+        finally:
+            web.shutdown()
+            server_thread.join(2)

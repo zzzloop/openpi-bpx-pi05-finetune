@@ -10,4 +10,8 @@ fi
 export PYTHONPATH="$repo:$repo/src:$repo/packages/openpi-client/src"
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
 unset PYTHONHOME
+if [[ ${1:-} == console ]]; then
+  shift
+  exec "$python" -m smolvla_bpx.console "$@"
+fi
 exec "$python" -m smolvla_bpx.cli "$@"

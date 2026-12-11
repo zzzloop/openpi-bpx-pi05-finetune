@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BPX · SmolVLA 对照控制台</title>
+  <style>
+    :root { font: 15px/1.55 system-ui, sans-serif; color: #182933; background: #eff3f4; }
+    * { box-sizing: border-box; } body { margin: 0; }
+    main { max-width: 980px; margin: 38px auto; padding: 0 18px 36px; }
+    header { border-bottom: 1px solid #c8d5d9; padding-bottom: 16px; }
+    h1 { margin: 4px 0; font-size: clamp(25px, 4vw, 36px); letter-spacing: -.025em; }
+    h2 { margin: 0 0 12px; font-size: 17px; }
+    p { margin: 5px 0; color: #50646b; }
+    .label { color: #156963; font-weight: 700; font-size: 12px; letter-spacing: .13em; }
+    .panel { background: white; border: 1px solid #d5dfe2; border-radius: 14px; margin: 16px 0; padding: 18px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 10px; }
+    label { display: grid; gap: 4px; font-size: 13px; color: #375059; }
+    input, select, button { font: inherit; border: 1px solid #bbcbd0; border-radius: 7px; padding: 7px 10px; background: #fff; color: inherit; }
+    input, select { width: 100%; min-width: 0; }
+    button { cursor: pointer; } button:disabled { opacity: .46; cursor: not-allowed; }
+    .primary { background: #17665e; color: white; border-color: #17665e; }
+    .danger { color: #922338; border-color: #d198a3; }
+    .row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+    .buttons { display: flex; flex-wrap: wrap; margin-top: 12px; gap: 8px; }
+    .wide { grid-column: span 2; }
+    code { overflow-wrap: anywhere; color: #21494b; }
+    pre { margin: 8px 0 0; border-radius: 8px; background: #17292f; color: #dcebe8; padding: 12px; min-height: 160px; max-height: 48vh; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+    #notice { color: #99293c; overflow-wrap: anywhere; } #jobStatus { font-weight: 700; color: #17665e; }
+    @media (max-width: 500px) { .wide { grid-column: 1 / -1; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="label">BPX LAB · BASELINE</span>
+    <h1>SmolVLA 对照控制台</h1>
+    <p>独立于 π₀.₅ 工作台。单 GPU 微调、验证集回放和工控机兼容推理。</p>
+  </header>
+  <section class="panel">
+    <div class="row"><h2>01 · 数据与训练</h2><span id="assets">正在检查基础权重…</span></div>
+    <p>数据包：<code id="release">—</code></p>
+    <p>模型目录：<code id="models">—</code></p>
+    <form id="trainForm">
+      <div class="grid">
+        <label class="wide">实验名<input id="experiment" value="replay15_v001" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}"></label>
+        <label>物理 GPU 编号<input id="gpu" type="number" min="0" max="63" value="2" required></label>
+        <label>总 steps<input id="steps" type="number" min="1" max="1000000" value="10000" required></label>
+        <label>Batch size<input id="batch" type="number" min="1" max="256" value="4" required></label>
+        <label>Workers<input id="workers" type="number" min="0" max="64" value="4" required></label>
+        <label>保存间隔<input id="save" type="number" min="1" max="1000000" value="2000" required></label>
+      </div>
+      <div class="buttons">
+        <button id="check" type="button" disabled>核对数据与划分</button>
+        <button id="smoke" type="button" disabled>GPU 预检 · 2 步</button>
+        <button id="train" class="primary" type="submit" disabled>开始微调</button>
+      </div>
+    </form>
+  </section>
+  <section class="panel">
+    <h2>02 · 回放与推理</h2>
+    <div class="grid">
+      <label class="wide">SmolVLA Checkpoint<select id="checkpoint" required><option value="">选择一个已保存的 checkpoint</option></select></label>
+      <label>回放每条轨迹样本数<input id="samples" type="number" min="1" max="256" value="8" required></label>
+    </div>
+    <p>离线回放不连接机器人。推理用 <code>23789</code>，和 π₀.₅ 不能同时占用；切换前先停用工控机策略。</p>
+    <div class="buttons">
+      <button id="eval" disabled>回放验证集</button>
+      <button id="serve" class="primary" disabled>启动兼容推理</button>
+    </div>
+  </section>
+  <section class="panel" aria-label="任务状态">
+    <div class="row"><h2>03 · 运行日志</h2><span id="jobStatus">空闲</span><button id="stop" class="danger" disabled>停止本控制台任务</button></div>
+    <p id="notice" role="alert"></p>
+    <p>结果：<code id="artifact">—</code></p>
+    <p>日志文件：<code id="logPath">—</code></p>
+    <pre id="log">暂无日志</pre>
+  </section>
+</main>
+<script>
+  "use strict";
+  const byId = (id) => document.getElementById(id);
+  const num = (id) => byId(id).valueAsNumber;
+  let state = null, sending = false, incoming = false, assets = false, known = [];
+  const kinds = {check:"数据核对", smoke:"GPU 预检", train:"微调", eval:"验证集回放", serve:"兼容推理"};
+  const statuses = {running:"运行中", stopping:"正在停止", stopped:"已停止", completed:"已完成", failed:"失败"};
+  function buttons() {
+    const job = state?.job;
+    const busy = job && ["running", "stopping"].includes(job.status);
+    byId("check").disabled = !state || sending || !!busy;
+    for (const id of ["smoke", "train", "eval", "serve"]) {
+      byId(id).disabled = !state || sending || !!busy || !assets || (["eval","serve"].includes(id) && !byId("checkpoint").value);
+    }
+    byId("stop").disabled = sending || job?.status !== "running";
+  }
+  async function request(path, body) {
+    const reply = await fetch(path, body === undefined ? {cache:"no-store"} : {
+      method:"POST", headers:{"Content-Type":"application/json", "X-Console-Token":state.token},
+      body:JSON.stringify(body)
+    });
+    const answer = await reply.json();
+    if (!reply.ok) throw new Error(answer.error || `HTTP ${reply.status}`);
+    return answer;
+  }
+  async function refresh() {
+    if (incoming) return;
+    incoming = true;
+    try {
+      const current = await request("/api/state");
+      state = current;
+      assets = current.assets;
+      byId("assets").textContent = assets ? "基础权重已准备" : "运行 setup_once.sh 准备公开基础权重";
+      byId("release").textContent = current.release;
+      byId("models").textContent = current.models;
+      if (known.join("|") !== current.checkpoints.join("|")) {
+        const select = byId("checkpoint"), previous = select.value;
+        known = current.checkpoints;
+        select.replaceChildren(new Option("选择一个已保存的 checkpoint", ""), ...known.map((key) => new Option(key, key)));
+        select.value = known.includes(previous) ? previous : "";
+      }
+      const job = current.job, log = byId("log");
+      byId("jobStatus").textContent = job ? `${kinds[job.kind]} · ${job.serving ? "已监听 23789" : statuses[job.status]}${job.exit_code ? `（退出码 ${job.exit_code}）` : ""}` : "空闲";
+      byId("artifact").textContent = job?.artifact || "—";
+      byId("logPath").textContent = job?.log_path || "—";
+      if (job?.log && job.log !== log.textContent) {
+        const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+        log.textContent = job.log;
+        if (follow) log.scrollTop = log.scrollHeight;
+      }
+    } catch (error) {
+      byId("notice").textContent = error.message;
+    } finally {
+      incoming = false;
+      buttons();
+    }
+  }
+  async function mutate(path, body) {
+    if (!state || sending) return;
+    sending = true;
+    byId("notice").textContent = "";
+    buttons();
+    try {
+      await request(path, body);
+      await refresh();
+    } catch (error) {
+      byId("notice").textContent = error.message;
+    } finally {
+      sending = false;
+      buttons();
+    }
+  }
+  function launch(kind) {
+    if (kind !== "check" && !byId("gpu").reportValidity()) return;
+    if (kind === "eval" && !byId("samples").reportValidity()) return;
+    if (kind === "serve" && !window.confirm("请先停用工控机策略，并确认原 π₀.₅ 服务已停止。现在启动 SmolVLA 推理？")) return;
+    const inputs = {kind};
+    if (kind !== "check") inputs.gpu = num("gpu");
+    if (kind === "train") Object.assign(inputs, {name:byId("experiment").value, steps:num("steps"), batch:num("batch"), workers:num("workers"), save:num("save")});
+    if (kind === "eval" || kind === "serve") inputs.checkpoint = byId("checkpoint").value;
+    if (kind === "eval") inputs.samples = num("samples");
+    if (kind === "serve") inputs.confirm_robot_idle = true;
+    mutate("/api/start", inputs);
+  }
+  byId("trainForm").addEventListener("submit", (event) => { event.preventDefault(); launch("train"); });
+  for (const id of ["check", "smoke", "eval", "serve"]) byId(id).onclick = () => launch(id);
+  byId("checkpoint").onchange = buttons;
+  byId("stop").onclick = () => {
+    const msg = state.job.kind === "serve" ? "请先停用工控机策略。确认停止本控制台启动的 SmolVLA 服务？" : "确认停止当前任务？未保存的进度将丢失。";
+    if (window.confirm(msg)) mutate("/api/stop", {id:state.job.id});
+  };
+  refresh();
+  window.setInterval(refresh, 2500);
+</script>
+</body>
+</html>

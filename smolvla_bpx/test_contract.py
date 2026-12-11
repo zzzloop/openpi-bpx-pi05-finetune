@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from pathlib import Path
+import sys
 import zlib
 
 import numpy as np
@@ -77,6 +79,45 @@ def test_websocket_matches_existing_handshake_and_compression():
                 assert response["server_timing"]["infer_ms"] >= 0
 
     asyncio.run(asyncio.wait_for(query(), timeout=5))
+
+
+def test_current_ros1_client_can_read_the_same_action_chunk(monkeypatch):
+    scripts = Path(__file__).resolve().parents[2] / "ros_v2_openpi_delivery/openpi_bpx_ros1/scripts"
+    if not scripts.is_dir():
+        pytest.skip("Current ROS1 client source is outside the standalone server checkout")
+    monkeypatch.syspath_prepend(str(scripts))
+    from openpi_websocket_client import OpenPiWebsocketClient
+    import bpx_mapping
+
+    class FixedPolicy:
+        def infer(self, observation):
+            effective = np.linspace(.02, .18, 18, dtype=np.float32)
+            requested = decode_observation(observation)
+            assert requested["task"] == [_obs()["prompt"]]
+            return {"actions": encode_actions(np.tile(effective, (30, 1)))}
+
+    def robot_request(port):
+        client = OpenPiWebsocketClient("127.0.0.1", port, 2, 2)
+        try:
+            metadata = client.connect()
+            assert metadata["action_horizon"] == 30 and metadata["request_compression"] == "zlib-v1"
+            response = client.infer(_obs())
+            actions = response["actions"]
+            assert actions.shape == (30, 23) and np.isfinite(actions).all()
+            assert response["client_timing"]["end_to_end_ms"] >= 0
+            waist = np.array([.02, -.02, .01])
+            motor_targets = np.stack([bpx_mapping.model_action_to_hardware_target(row, waist) for row in actions])
+            assert motor_targets.shape == (30, 21)
+            np.testing.assert_array_equal(motor_targets[:, :3], np.tile(waist, (30, 1)))
+        finally:
+            client.close()
+
+    async def run():
+        model = WebsocketPolicyServer(FixedPolicy(), metadata={"action_horizon": 30, "raw_action_dim": 23})
+        async with serve(model._handler, "127.0.0.1", 0, compression=None) as server:
+            await asyncio.to_thread(robot_request, server.sockets[0].getsockname()[1])
+
+    asyncio.run(asyncio.wait_for(run(), timeout=6))
 
 
 def test_split_binding_and_normalization(tmp_path):
