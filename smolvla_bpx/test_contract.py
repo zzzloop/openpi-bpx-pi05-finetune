@@ -17,7 +17,8 @@ from openpi.policies import bpx_constants as bpx
 from openpi.serving.websocket_policy_server import WebsocketPolicyServer
 from openpi.training.validation_split import inventory
 from openpi_client import msgpack_numpy
-from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON, STATE, inspect_release, normalization
+from smolvla_bpx.cli import _batch
+from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON, STATE, inspect_release, normalization, open_dataset
 from smolvla_bpx.policy import decode_observation, encode_actions, load_policy_config
 
 
@@ -59,6 +60,75 @@ def test_config_json_dispatches_type_through_lerobot_registry(tmp_path, monkeypa
     with pytest.raises(FileNotFoundError, match="Missing local SmolVLA config"):
         load_policy_config(tmp_path / "not-a-checkpoint", "cuda:0")
     loader.assert_not_called()
+
+
+def test_sparse_episode_windows_keep_targets_and_original_video_id(tmp_path, monkeypatch):
+    class NativeDataset:
+        """Small stand-in using v0.3.3's compact offsets and global item IDs."""
+        def __init__(self, repo_id, *, root, episodes, delta_timestamps, video_backend):
+            self.episodes = episodes
+            self.delta_timestamps = delta_timestamps
+            lengths = [40, 41, 42]
+            self.episode_data_index = {"from": [0, 40, 81], "to": [40, 81, 123]}
+            self.frames = [(episode, frame) for episode, length in zip(episodes, lengths, strict=True)
+                           for frame in range(length)]
+            features = {f"observation.images.{key}": {} for key in (*CAMERAS, bpx.BPX_DROPPED_IMAGE_KEY)}
+            self.meta = SimpleNamespace(info={"features": features}, features=features)
+
+        def _get_query_indices(self, idx, ep_idx):
+            start, end = (self.episode_data_index[key][ep_idx] for key in ("from", "to"))
+            offsets = idx + np.arange(len(self.delta_timestamps[ACTION]))
+            return {ACTION: np.clip(offsets, start, end - 1)}, {"action_is_pad": (offsets < start) | (offsets >= end)}
+
+        def __getitem__(self, idx):
+            episode, frame = self.frames[idx]
+            indices, pad = self._get_query_indices(idx, episode)
+            return {ACTION: [self.frames[i] for i in indices[ACTION]], "video_episode": episode,
+                    "episode_index": episode, "frame_index": frame, **pad}
+
+    monkeypatch.setitem(sys.modules, "lerobot.datasets.lerobot_dataset", SimpleNamespace(LeRobotDataset=NativeDataset))
+    monkeypatch.delitem(sys.modules, "smolvla_bpx.lerobot_compat", raising=False)
+    try:
+        dataset = open_dataset(SimpleNamespace(root=tmp_path), [228, 0, 2])
+        assert dataset.episodes == [0, 2, 228]
+        assert dataset.episode_data_index["from"] == [0, 40, 81]  # offsets used by offline replay stay compact
+        for offset, episode in ((0, 0), (40, 2), (81, 228)):
+            item = dataset[offset]
+            assert item["video_episode"] == item["episode_index"] == episode
+            assert item[ACTION] == [(episode, i) for i in range(HORIZON)]
+            assert not item["action_is_pad"].any()
+        last = dataset[80]
+        assert last[ACTION] == [(2, 40)] * HORIZON
+        assert last["action_is_pad"].tolist() == [False] + [True] * (HORIZON - 1)
+        with pytest.raises(ValueError, match="does not match episode"):
+            dataset._get_query_indices(40, 228)
+        with pytest.raises(ValueError, match="outside the selected split"):
+            dataset._get_query_indices(40, 18)
+    finally:
+        sys.modules.pop("smolvla_bpx.lerobot_compat", None)
+
+
+def test_batch_rejects_padding_from_an_invalid_first_action_but_keeps_true_tails():
+    class CpuTensor(np.ndarray):
+        def to(self, *_, **__):
+            return self
+
+    def tensor(values):
+        return np.asarray(values).view(CpuTensor)
+
+    pad = tensor(np.zeros((2, HORIZON), dtype=bool))
+    pad[0, 1:] = True  # short tail is valid, first action is not padding
+    raw = {
+        STATE: tensor(np.zeros((2, 18))),
+        ACTION: tensor(np.zeros((2, HORIZON, 18))),
+        "task": ["a", "b"],
+        "action_is_pad": pad,
+        **{f"observation.images.{name}": tensor(np.zeros((2, 3, 4, 4))) for name in CAMERAS},
+    }
+    assert _batch(raw, "cpu")["actions_id_pad"] is pad
+    pad[1, :] = True
+    with pytest.raises(ValueError, match="first action must be valid"):
+        _batch(raw, "cpu")
 
 
 def test_inputs_and_absolute_action_contract():

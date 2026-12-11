@@ -67,12 +67,12 @@ def inspect_release(root: Path, split_path: Path, *, verify_files: bool = True) 
 
 
 def open_dataset(release: Release, episodes: list[int]):
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from smolvla_bpx.lerobot_compat import BpxLeRobotDataset
 
-    dataset = LeRobotDataset(
+    dataset = BpxLeRobotDataset(
         REPO_ID,
         root=release.root,
-        episodes=sorted(episodes),
+        episodes=episodes,
         delta_timestamps={ACTION: [step / bpx.BPX_FPS for step in range(HORIZON)]},
         video_backend="pyav",
     )

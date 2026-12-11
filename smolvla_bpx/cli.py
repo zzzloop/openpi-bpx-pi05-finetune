@@ -53,15 +53,19 @@ def _device(requested):
 
 
 def _batch(raw, device):
+    pad = raw.get("action_is_pad")
+    if pad is None or tuple(pad.shape) != (len(raw[ACTION]), HORIZON):
+        raise ValueError(f"Expected a {HORIZON}-step padding mask for every training sample")
+    if bool(pad[:, 0].any()):
+        raise ValueError("The first action must be valid in every episode window; refusing to train on a misaligned batch")
     batch = {
         STATE: raw[STATE].to(device, non_blocking=True),
         ACTION: raw[ACTION].to(device, non_blocking=True),
         "task": raw["task"],
         **{dest: raw[f"observation.images.{src}"].to(device, non_blocking=True) for src, dest in CAMERAS.items()},
-    }
-    if "action_is_pad" in raw:
         # v0.3.3 dataset and SmolVLA forward use different spellings.
-        batch["actions_id_pad"] = raw["action_is_pad"].to(device, non_blocking=True)
+        "actions_id_pad": pad.to(device, non_blocking=True),
+    }
     return batch
 
 
@@ -131,7 +135,11 @@ def train(args):
                 batches = iter(loader)
                 raw = next(batches)
             optimizer.zero_grad(set_to_none=True)
-            loss, _ = policy(_batch(raw, device))
+            batch = _batch(raw, device)
+            if step == 1:
+                valid = (~raw["action_is_pad"]).sum(dim=-1).tolist()
+                print(f"First batch valid action steps (out of {HORIZON}): {valid}", flush=True)
+            loss, _ = policy(batch)
             value = float(loss.detach())
             if not np.isfinite(value):
                 raise FloatingPointError(f"Non-finite SmolVLA loss at step {step}")
@@ -143,7 +151,7 @@ def train(args):
             row = {"step": step, "loss": value, "lr": scheduler.get_last_lr()[0]}
             log.write(json.dumps(row, allow_nan=False) + "\n")
             if step == 1 or step % 50 == 0:
-                print(f"[{step}/{args.steps}] loss={value:.6f} elapsed={time.monotonic()-started:.1f}s", flush=True)
+                print(f"[{step}/{args.steps}] loss={value:.6g} elapsed={time.monotonic()-started:.1f}s", flush=True)
             if step % args.save_every == 0 or step == args.steps:
                 _write_checkpoint(run_dir, step, policy, run_info)
 
@@ -171,6 +179,8 @@ def replay(args):
             continue
         for frame in np.linspace(0, last, min(args.samples_per_episode, last + 1), dtype=int).tolist():
             item = dataset[offset + frame]
+            if int(item["episode_index"]) != episode or bool(item["action_is_pad"].any()):
+                raise ValueError(f"Expected a complete held-out action window: episode {episode}, frame {frame}")
             obs = {"qpos": item[STATE].numpy(), "prompt": item["task"],
                    "images": {name: item[f"observation.images.{name}"].numpy() for name in CAMERAS}}
             generator = torch.Generator(device=device).manual_seed(args.seed + (episode << 32) + frame)
