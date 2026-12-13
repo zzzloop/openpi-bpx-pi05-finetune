@@ -13,6 +13,8 @@ from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON
 
 PLOTS = ("loss_trend_latest.png", "generalization_latest.png", "camera_views_latest.png", "action_targets_latest.png")
 STATE_FILE = "training_state.pt"
+BEST_DIR = "validation_best"
+CHECKPOINT_FILES = (STATE_FILE, "config.json", "model.safetensors", "bpx_smolvla.json")
 
 
 def atomic_write(path, writer):
@@ -109,7 +111,7 @@ def summary(history):
     best = min(history, key=lambda r: r["val_loss"])
     first, last = history[max(0, len(history) - 3)], history[-1]
     return {"best_step": best["step"], "best_val_loss": best["val_loss"],
-            "checkpoint": f"{best['step']:06d}", "latest": history[-1],
+            "checkpoint": best.get("checkpoint", f"{best['step']:06d}"), "latest": history[-1],
             "warning": ("连续两次验证损失上升，训练参考损失下降；存在过拟合迹象，建议比较较早权重。"
                         if len(history) >= 3 and first["val_loss"] < history[-2]["val_loss"] < last["val_loss"]
                         and first["train_eval_loss"] > last["train_eval_loss"] else "")}
@@ -249,13 +251,44 @@ def restore(path, optimizer, scheduler, device):
     return state["step"], state["history"]
 
 
+def checkpoint_dirs(run):
+    for parent in (run, run / BEST_DIR):
+        if parent.is_dir() and not parent.is_symlink():
+            for path in parent.iterdir():
+                if path.name.isdigit() and not path.is_symlink() and path.is_dir():
+                    yield path
+
+
 def latest_checkpoint(run):
-    paths = [p for p in run.iterdir() if p.name.isdigit() and not p.is_symlink()
-             and all((p / name).is_file() and not (p / name).is_symlink()
-                     for name in (STATE_FILE, "config.json", "model.safetensors", "bpx_smolvla.json"))]
+    paths = [p for p in checkpoint_dirs(run)
+             if all((p / name).is_file() and not (p / name).is_symlink() for name in CHECKPOINT_FILES)]
     if not paths:
         raise ValueError("未发现可续训的完整断点。旧版仅有权重，不能恢复优化器。")
     return max(paths, key=lambda p: int(p.name))
+
+
+def retire_superseded_best(run, previous, current):
+    """Only retire a managed, off-cycle winner after its replacement is committed."""
+    if not previous or previous == current:
+        return
+    parent = run / BEST_DIR
+    parts = previous.split("/")
+    if len(parts) != 2 or parts[0] != BEST_DIR or not parts[1].isdigit():
+        return  # Never touch legacy, periodic or final numeric directories.
+    old, new = parent / parts[1], run / current
+    if (parent.is_symlink() or old.is_symlink() or new.is_symlink() or not old.is_dir()
+            or not all((new / key).is_file() for key in CHECKPOINT_FILES)):
+        return
+    if {f.name for f in old.iterdir()} != set(CHECKPOINT_FILES):
+        return
+    if not all((old / name).is_file() and not (old / name).is_symlink() for name in CHECKPOINT_FILES):
+        return
+    meta = json.loads((old / "bpx_smolvla.json").read_text(encoding="utf-8"))
+    if meta.get("save_reason") != "validation_best" or meta.get("step") != int(old.name):
+        return
+    for name in CHECKPOINT_FILES:
+        (old / name).unlink()
+    old.rmdir()
 
 
 def resume_log(path, step):

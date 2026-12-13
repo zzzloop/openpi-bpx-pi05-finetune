@@ -18,7 +18,7 @@ import threading
 from urllib.parse import urlsplit
 
 from smolvla_bpx.dataset import RELEASE
-from smolvla_bpx.monitoring import PLOTS, latest_checkpoint
+from smolvla_bpx.monitoring import BEST_DIR, PLOTS, checkpoint_dirs, latest_checkpoint
 from smolvla_bpx.qdfm import METHODS
 from smolvla_bpx.policy import CHECKPOINT_META, MODEL_ROOT, SUBDIR, pretrained_assets
 
@@ -40,9 +40,15 @@ def public_checkpoint(root, relative):
     if not isinstance(relative, str):
         raise ValueError("请选择一个已保存的 SmolVLA checkpoint")
     name, slash, step = relative.partition("/")
+    folder = root / name
+    if folder.is_symlink():
+        raise ValueError("不允许使用符号链接实验目录")
+    if step.startswith(BEST_DIR + "/"):
+        folder = folder / BEST_DIR
+        step = step.split("/", 1)[1]
     if not slash or not NAME.fullmatch(name) or not STEP.fullmatch(step):
         raise ValueError("请选择一个已保存的 SmolVLA checkpoint")
-    path = root / name / step
+    path = folder / step
     if path.parent.is_symlink() or path.is_symlink() or not all(
         (path / item).is_file() and not (path / item).is_symlink()
         for item in (CHECKPOINT_META, "config.json", "model.safetensors")
@@ -72,8 +78,8 @@ class Controller:
         for experiment in sorted(self.root.iterdir()):
             if not NAME.fullmatch(experiment.name) or experiment.is_symlink() or not experiment.is_dir():
                 continue
-            for step in sorted(experiment.iterdir(), key=lambda path: path.name):
-                key = f"{experiment.name}/{step.name}"
+            for step in checkpoint_dirs(experiment):
+                key = step.relative_to(self.root).as_posix()
                 if not STEP.fullmatch(step.name):
                     continue
                 try:
@@ -165,7 +171,7 @@ class Controller:
                 if artifact.is_symlink() or not artifact.is_dir():
                     raise ValueError("原实验目录不存在")
                 latest = latest_checkpoint(artifact)
-                public_checkpoint(self.root, f"{name}/{latest.name}")
+                public_checkpoint(self.root, latest.relative_to(self.root).as_posix())
                 if steps <= int(latest.name):
                     raise ValueError(f"续训总步数需大于 {int(latest.name)}")
                 original = json.loads((latest / CHECKPOINT_META).read_text(encoding="utf-8"))
@@ -184,7 +190,8 @@ class Controller:
             argv += ["--checkpoint", str(checkpoint)]
             if kind == "eval":
                 samples = validate_integer(data, "samples", 1, 256, 8)
-                artifact = checkpoint.parent / f"heldout_{checkpoint.name}_{secrets.token_hex(4)}.json"
+                run = checkpoint.parent.parent if checkpoint.parent.name == BEST_DIR else checkpoint.parent
+                artifact = run / f"heldout_{checkpoint.name}_{secrets.token_hex(4)}.json"
                 argv += ["--samples-per-episode", str(samples), "--output", str(artifact)]
             else:
                 if data.get("confirm_robot_idle") is not True:

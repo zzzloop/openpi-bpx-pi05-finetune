@@ -130,7 +130,8 @@ class MonitoringTest(unittest.TestCase):
             folder = run / "monitoring"
             summary = json.loads((folder / "validation_summary.json").read_text())
             self.assertTrue((run / summary["checkpoint"] / "model.safetensors").is_file())
-            self.assertTrue((run / "000002" / monitor.STATE_FILE).is_file())  # best outside save cadence
+            self.assertFalse((run / "000002").exists())  # best-only snapshots aren't periodic
+            self.assertEqual(sorted(p.name for p in run.iterdir() if p.name.isdigit()), ["000003", "000006", "000008"])
             self.assertTrue(list(run.glob("interrupted-*.jsonl")))
             for image in monitor.PLOTS:
                 with Image.open(folder / image) as png:
@@ -143,6 +144,40 @@ class MonitoringTest(unittest.TestCase):
             args.steps, args.batch_size = 10, 8
             with self.assertRaisesRegex(ValueError, "Resume settings"):
                 cli.train(args)
+
+    @unittest.skipIf(torch is None, "requires PyTorch CPU")
+    def test_off_cycle_best_survives_then_rotates_without_removing_periodic_or_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "make_policy", tiny_policy), \
+                patch.object(cli, "open_dataset", Samples), patch.object(cli, "_release", lambda _: release()), \
+                patch.object(cli, "version", lambda _: "test"):
+            args = SimpleNamespace(store_root=Path(tmp), device="cpu", batch_size=4, steps=8, seed=42, workers=0,
+                                   name="retention", save_every=4, eval_every=1, eval_samples=2, resume=False)
+            run = args.store_root / cli.SUBDIR / args.name
+            def metric(value):
+                return {"val_loss": value, "train_eval_loss": .01, "gap": value - .01}
+            # Stop after the best-only step 2 was saved; it must be independently resumable.
+            with patch.object(monitor, "compare", side_effect=[metric(.9), metric(.7), InterruptedError()]), \
+                    self.assertRaises(InterruptedError):
+                cli.train(args)
+            self.assertEqual(monitor.latest_checkpoint(run), run / "validation_best/000002")
+            self.assertFalse((run / "validation_best/000001").exists())
+            (run / "000001").mkdir()  # old standalone numeric directory, never retire it
+            args.resume = True
+            with patch.object(monitor, "compare", side_effect=map(metric, [.6, .8, .7, .8, .7, .9])):
+                cli.train(args)
+            self.assertEqual(sorted(p.name for p in run.iterdir() if p.name.isdigit()), ["000001", "000004", "000008"])
+            self.assertEqual([p.name for p in (run / "validation_best").iterdir()], ["000003"])
+            summary = json.loads((run / "monitoring/validation_summary.json").read_text())
+            self.assertEqual(summary["checkpoint"], "validation_best/000003")
+            self.assertEqual(monitor.latest_checkpoint(run).name, "000008")
+            # If a new regular checkpoint wins, use it directly without another copy.
+            args.steps = 12
+            with patch.object(monitor, "compare", side_effect=map(metric, [.9, .8, .7, .4])):
+                cli.train(args)
+            self.assertEqual(list((run / "validation_best").iterdir()), [])
+            summary = json.loads((run / "monitoring/validation_summary.json").read_text())
+            self.assertEqual(summary["checkpoint"], "000012")
+            self.assertTrue((run / "000004").is_dir())
 
 
 if __name__ == "__main__":

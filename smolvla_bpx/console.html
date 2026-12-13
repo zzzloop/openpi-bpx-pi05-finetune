@@ -62,13 +62,13 @@
         <label>总 steps<input id="steps" type="number" min="1" max="1000000" value="10000" required></label>
         <label>Batch size<input id="batch" type="number" min="1" max="256" value="4" required></label>
         <label>Workers<input id="workers" type="number" min="0" max="64" value="4" required></label>
-        <label>保存间隔<input id="save" type="number" min="1" max="1000000" value="2000" required></label>
+        <label>常规保存间隔 steps<input id="save" type="number" min="1" max="1000000" value="2000" required></label>
         <label>验证间隔 steps<input id="interval" type="number" min="1" max="1000000" value="250" required></label>
         <label>每侧固定样本数<input id="evalSamples" type="number" min="1" max="512" value="24" required></label>
       </div>
       <p class="hint" id="budget"></p>
       <p class="hint" id="methodHint"></p>
-      <p class="hint">常规保存、验证创新低和最后一步都会写入完整断点。续训请先在下方监控中选择原实验，再点「载入续训设置」。</p>
+      <p class="hint">实验根目录按常规间隔和最后一步保存。验证创新低时额外保留一个最优断点（validation_best），与常规保存重合时不重复写入。续训请先在下方选原实验，再点「载入续训设置」。</p>
       <div class="buttons">
         <button id="check" type="button" disabled>核对数据与划分</button>
         <button id="smoke" type="button" disabled>GPU 预检 · 2 步</button>
@@ -174,7 +174,8 @@
       methods[run.method] || run.method,
       p ? "已采样 " + p.samples.toLocaleString() + " · 约 " + p.equivalent_epochs.toFixed(2) + " epoch" : "暂无训练指标",
       v ? "最近验证 " + v.latest.step + " 步 · 历史最低 " + format(v.best_val_loss) : "暂无固定验证",
-      run.resume_step ? "可恢复至 " + run.resume_step + " 步" : "没有完整续训断点"
+      run.resume_step ? "可恢复至 " + run.resume_step + " 步" : "没有完整续训断点",
+      run.save_every ? "常规保存 " + run.save_every + " 步 · 验证 " + run.eval_every + " 步" : ""
     ].join("  /  ") : "开始新实验后，这里会显示训练与验证记录。";
     byId("warning").textContent = v?.warning || "";
     const quad = run?.last_quad;

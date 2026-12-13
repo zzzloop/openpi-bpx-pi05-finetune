@@ -237,17 +237,33 @@ def _train_run(args, run_dir):
             regular = step % args.save_every == 0 or step == args.steps
             evaluate = step % args.eval_every == 0 or step == args.steps
             improved = False
+            previous_best = None
             if evaluate:
                 metrics = monitor.compare(policy, device, {"train": dataset, "validation": validation}, plan, _batch)
                 improved = not history or metrics["val_loss"] < min(r["val_loss"] for r in history)
+                if improved and history:
+                    previous_best = monitor.summary(history)["checkpoint"]
                 history.append({"step": step, **metrics})
                 print(f"[eval {step}] train_ref={metrics['train_eval_loss']:.6g} val={metrics['val_loss']:.6g} "
                       f"gap={metrics['gap']:+.6g} best={improved}", flush=True)
             if regular or improved:
-                _write_checkpoint(run_dir, step, policy, run_info,
+                parent = run_dir if regular else run_dir / monitor.BEST_DIR
+                if parent.is_symlink():
+                    raise ValueError("Checkpoint destination must not be a symlink")
+                parent.mkdir(exist_ok=True)
+                reason = ("final" if step == args.steps else "periodic") if regular else "validation_best"
+                if improved:
+                    history[-1]["checkpoint"] = (parent / f"{step:06d}").relative_to(run_dir).as_posix()
+                print(f"[save {step}] {reason}" + (" + validation_best" if regular and improved else ""), flush=True)
+                _write_checkpoint(parent, step, policy, {**run_info, "save_reason": reason},
                                   monitor.training_state(optimizer, scheduler, step, history, device))
             if evaluate:
                 monitor.publish_history(folder, history)
+                if improved and previous_best:
+                    try:
+                        monitor.retire_superseded_best(run_dir, previous_best, history[-1]["checkpoint"])
+                    except (OSError, ValueError) as exc:
+                        logging.warning("Could not retire previous validation best: %s", exc)
                 if monitor.summary(history)["warning"]:
                     logging.warning(monitor.summary(history)["warning"])
             if step == completed + 1 or evaluate or regular or step % 50 == 0:

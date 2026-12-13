@@ -146,6 +146,28 @@ def test_paired_methods_validate_recipe_and_exercise_the_fourth_update(tmp_path)
         controller._launch_options({"kind": "train", "method": "typo"})
 
 
+def test_off_cycle_winner_can_replay_and_resume(tmp_path):
+    controller = prepared(tmp_path)
+    _, path = add_checkpoint(controller.root, "new", "003000")
+    meta = path / CHECKPOINT_META
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), "batch_size": 72, "eval_every": 250,
+                                "eval_samples": 24, "seed": 42, "save_reason": "validation_best"}))
+    (path / STATE_FILE).touch()
+    parent = path.parent / "validation_best"
+    parent.mkdir()
+    path.rename(parent / path.name)
+    key = "new/validation_best/003000"
+    assert controller.checkpoints() == [key]
+    _, _, argv, report = controller._launch_options({"kind": "eval", "checkpoint": key})
+    assert argv[argv.index("--checkpoint") + 1] == str(parent / path.name)
+    assert report.parent == path.parent
+    _, _, argv, _ = controller._launch_options({"kind": "train", "name": "new", "resume": True,
+                                               "batch": 72, "steps": 8000})
+    assert "--resume" in argv
+    with pytest.raises(ValueError):
+        console.public_checkpoint(controller.root, "new/validation_best/../003000")
+
+
 def test_http_isolated_status_and_csrf_guard(tmp_path):
     controller = prepared(tmp_path)
     controller._popen.return_value.poll.return_value = 0
