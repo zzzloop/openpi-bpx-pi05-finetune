@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from smolvla_bpx import console
+from smolvla_bpx.monitoring import STATE_FILE
 from smolvla_bpx.policy import CHECKPOINT_META, pretrained_assets
 
 
@@ -95,6 +96,34 @@ def test_stop_targets_only_the_controller_job(tmp_path):
     assert controller.state()["job"]["status"] == "stopping"
 
 
+def test_training_ui_and_resume_share_a_fixed_validation_protocol(tmp_path):
+    controller = prepared(tmp_path)
+    data = {"kind": "train", "name": "large", "batch": 144, "workers": 32, "steps": 1667,
+            "interval": 100, "eval_samples": 24, "save": 500}
+    _, _, argv, _ = controller._launch_options(data)
+    assert argv[argv.index("--batch-size") + 1] == "144"
+    assert argv[argv.index("--workers") + 1] == "32"
+    assert argv[argv.index("--eval-every") + 1] == "100"
+    assert "--resume" not in argv
+    key, path = add_checkpoint(controller.root, "large", "000500")
+    meta_path = path / CHECKPOINT_META
+    info = {**json.loads(meta_path.read_text()), "batch_size": 144, "eval_every": 100, "eval_samples": 24, "seed": 42}
+    meta_path.write_text(json.dumps(info))
+    (path.parent / "run.json").write_text(json.dumps(info))
+    assert key in controller.checkpoints()
+    assert controller.experiments()["large"]["resume_step"] is None
+    with pytest.raises(ValueError, match="旧版"):
+        controller._launch_options({**data, "resume": True})
+    (path / STATE_FILE).touch()
+    assert controller.experiments()["large"]["resume_step"] == 500
+    _, _, argv, _ = controller._launch_options({**data, "resume": True})
+    assert "--resume" in argv and argv[argv.index("--seed") + 1] == "42"
+    with pytest.raises(ValueError, match="保持原实验"):
+        controller._launch_options({**data, "resume": True, "batch": 4})
+    with pytest.raises(ValueError, match="总步数"):
+        controller._launch_options({**data, "resume": True, "steps": 500})
+
+
 def test_http_isolated_status_and_csrf_guard(tmp_path):
     controller = prepared(tmp_path)
     controller._popen.return_value.poll.return_value = 0
@@ -114,9 +143,20 @@ def test_http_isolated_status_and_csrf_guard(tmp_path):
         try:
             code, body = query("GET", "/")
             assert code == 200 and "SmolVLA 对照控制台" in body.decode()
+            assert "载入续训设置" in body.decode()
+            _, path = add_checkpoint(controller.root)
+            folder = path.parent / "monitoring"
+            folder.mkdir()
+            (path.parent / "run.json").write_text("{}")
+            (folder / "validation_summary.json").write_text('{"best_step":2}')
+            (folder / "generalization_latest.png").write_bytes(b"png")
+            assert query("GET", "/plots/smoke/generalization_latest.png?v=1") == (200, b"png")
+            assert query("GET", "/plots/smoke/validation_summary.json")[0] == 404
+            assert query("GET", "/plots/../generalization_latest.png")[0] == 404
             assert query("GET", "/api/state", {"Host": "raw.example"})[0] == 403
             code, body = query("GET", "/api/state")
             assert code == 200 and json.loads(body)["token"] == web.token
+            assert json.loads(body)["experiments"]["smoke"]["validation_summary"]["best_step"] == 2
             headers = {"Origin": f"http://{host}", "X-Console-Token": web.token}
             assert query("POST", "/api/start", {}, '{"kind":"check"}')[0] == 403
             assert query("POST", "/api/start", headers, '{"kind":"check"}')[0] == 202

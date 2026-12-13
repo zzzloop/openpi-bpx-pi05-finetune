@@ -27,6 +27,14 @@
     code { overflow-wrap: anywhere; color: #21494b; }
     pre { margin: 8px 0 0; border-radius: 8px; background: #17292f; color: #dcebe8; padding: 12px; min-height: 160px; max-height: 48vh; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
     #notice { color: #99293c; overflow-wrap: anywhere; } #jobStatus { font-weight: 700; color: #17665e; }
+    .readout { background: #edf5f4; border-radius: 9px; padding: 10px 12px; color: #49615f; font-size: 12px; }
+    .readout strong { display: block; color: #122f35; font-size: 18px; font-variant-numeric: tabular-nums; }
+    #plots img { display: block; width: 100%; height: auto; margin: 12px 0; border: 1px solid #e0e8ea; }
+    #plots img[hidden] { display: none; }
+    #watch { max-width: 100%; width: 320px; } #warning { color: #9b441a; }
+    #progress { width: 100%; accent-color: #17665e; }
+    details { margin: 12px 0; } summary { cursor: pointer; }
+    .hint { font-size: 13px; margin-top: 10px; overflow-wrap: anywhere; }
     @media (max-width: 500px) { .wide { grid-column: 1 / -1; } }
   </style>
 </head>
@@ -35,7 +43,7 @@
   <header>
     <span class="label">BPX LAB · BASELINE</span>
     <h1>SmolVLA 对照控制台</h1>
-    <p>独立于 π₀.₅ 工作台。单 GPU 微调、验证集回放和工控机兼容推理。</p>
+    <p>原版 SmolVLA 微调 · 不使用 QDFM。固定验证只做前向计算，不参与训练更新。</p>
   </header>
   <section class="panel">
     <div class="row"><h2>01 · 数据与训练</h2><span id="assets">正在检查基础权重…</span></div>
@@ -43,13 +51,18 @@
     <p>模型目录：<code id="models">—</code></p>
     <form id="trainForm">
       <div class="grid">
+        <label>训练模式<select id="mode"><option value="new">新实验</option><option value="resume">断点续训</option></select></label>
         <label class="wide">实验名<input id="experiment" value="replay15_v001" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}"></label>
         <label>物理 GPU 编号<input id="gpu" type="number" min="0" max="63" value="2" required></label>
         <label>总 steps<input id="steps" type="number" min="1" max="1000000" value="10000" required></label>
         <label>Batch size<input id="batch" type="number" min="1" max="256" value="4" required></label>
         <label>Workers<input id="workers" type="number" min="0" max="64" value="4" required></label>
         <label>保存间隔<input id="save" type="number" min="1" max="1000000" value="2000" required></label>
+        <label>验证间隔 steps<input id="interval" type="number" min="1" max="1000000" value="250" required></label>
+        <label>每侧固定样本数<input id="evalSamples" type="number" min="1" max="512" value="24" required></label>
       </div>
+      <p class="hint" id="budget"></p>
+      <p class="hint">常规保存、验证创新低和最后一步都会写入完整断点。续训请先在下方监控中选择原实验，再点「载入续训设置」。</p>
       <div class="buttons">
         <button id="check" type="button" disabled>核对数据与划分</button>
         <button id="smoke" type="button" disabled>GPU 预检 · 2 步</button>
@@ -58,7 +71,34 @@
     </form>
   </section>
   <section class="panel">
-    <h2>02 · 回放与推理</h2>
+    <div class="row"><h2>02 · 训练与验证</h2><select id="watch" aria-label="查看实验"><option value="">暂无实验</option></select></div>
+    <div class="grid">
+      <div class="readout">已完成 / 总步数<strong id="current">—</strong></div>
+      <div class="readout">训练 Loss（当前批）<strong id="loss">—</strong></div>
+      <div class="readout">训练参考（评估）<strong id="trainRef">—</strong></div>
+      <div class="readout">验证 Loss<strong id="val">—</strong></div>
+      <div class="readout">验证 − 训练参考<strong id="gap">—</strong></div>
+      <div class="readout">最低验证 step<strong id="best">—</strong></div>
+    </div>
+    <progress id="progress" max="1" value="0"></progress>
+    <p class="hint" id="summary"></p>
+    <p id="warning" role="status"></p>
+    <div class="buttons">
+      <button id="useBest" disabled>选中验证最优权重</button>
+      <button id="loadResume" disabled>载入续训设置</button>
+    </div>
+    <div id="plots">
+      <img id="curve" alt="固定训练参考与验证损失、泛化差距" hidden>
+      <details><summary>查看原始训练 Loss</summary><img id="rawLoss" alt="逐步训练损失" hidden></details>
+      <details><summary>查看三路训练图像与 18 维动作目标</summary>
+        <p class="hint" id="sampleInfo"></p>
+        <img id="views" alt="左眼、左腕与右腕" hidden>
+        <img id="targets" alt="同一训练样本的有效动作目标，不含填充" hidden>
+      </details>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>03 · 回放与推理</h2>
     <div class="grid">
       <label class="wide">SmolVLA Checkpoint<select id="checkpoint" required><option value="">选择一个已保存的 checkpoint</option></select></label>
       <label>回放每条轨迹样本数<input id="samples" type="number" min="1" max="256" value="8" required></label>
@@ -70,7 +110,7 @@
     </div>
   </section>
   <section class="panel" aria-label="任务状态">
-    <div class="row"><h2>03 · 运行日志</h2><span id="jobStatus">空闲</span><button id="stop" class="danger" disabled>停止本控制台任务</button></div>
+    <div class="row"><h2>04 · 运行日志</h2><span id="jobStatus">空闲</span><button id="stop" class="danger" disabled>停止本控制台任务</button></div>
     <p id="notice" role="alert"></p>
     <p>结果：<code id="artifact">—</code></p>
     <p>日志文件：<code id="logPath">—</code></p>
@@ -84,6 +124,74 @@
   let state = null, sending = false, incoming = false, assets = false, known = [];
   const kinds = {check:"数据核对", smoke:"GPU 预检", train:"微调", eval:"验证集回放", serve:"兼容推理"};
   const statuses = {running:"运行中", stopping:"正在停止", stopped:"已停止", completed:"已完成", failed:"失败"};
+  const format = (n) => Number.isFinite(n) ? n.toPrecision(5) : "—";
+  let watchedJob = null;
+  function updateBudget() {
+    const samples = num("steps") * num("batch");
+    byId("budget").textContent = Number.isFinite(samples) ? "训练样本预算：" + samples.toLocaleString() +
+      " 个动作窗口起点（总 steps × BS，含已完成部分）" : "";
+    byId("train").textContent = byId("mode").value === "resume" ? "继续训练" : "开始微调";
+  }
+  function monitor() {
+    const runs = state.experiments, select = byId("watch"), names = Object.keys(runs).sort();
+    const previous = select.value;
+    if (select.dataset.names !== names.join("|")) {
+      select.dataset.names = names.join("|");
+      select.replaceChildren(...(names.length ? names.map(name => new Option(name, name)) : [new Option("暂无实验", "")]));
+      if (runs[previous]) select.value = previous;
+    }
+    const job = state.job;
+    if (job && ["train","smoke"].includes(job.kind) && job.id !== watchedJob) {
+      const name = job.artifact.split(/[/\\]/).pop();
+      if (runs[name]) { select.value = name; watchedJob = job.id; }
+    }
+    const run = runs[select.value], p = run?.progress, v = run?.validation_summary, sample = run?.preview;
+    byId("current").textContent = p ? p.step + " / " + p.total_steps : "—";
+    byId("progress").value = p ? p.step / p.total_steps : 0;
+    byId("loss").textContent = format(p?.loss);
+    byId("trainRef").textContent = format(v?.latest.train_eval_loss);
+    byId("val").textContent = format(v?.latest.val_loss);
+    byId("gap").textContent = format(v?.latest.gap);
+    byId("best").textContent = v?.best_step ?? "—";
+    byId("summary").textContent = run ? [
+      p ? "已采样 " + p.samples.toLocaleString() + " · 约 " + p.equivalent_epochs.toFixed(2) + " epoch" : "暂无训练指标",
+      v ? "最近验证 " + v.latest.step + " 步 · 历史最低 " + format(v.best_val_loss) : "暂无固定验证",
+      run.resume_step ? "可恢复至 " + run.resume_step + " 步" : "没有完整续训断点"
+    ].join("  /  ") : "开始新实验后，这里会显示训练与验证记录。";
+    byId("warning").textContent = v?.warning || "";
+    byId("useBest").disabled = !v || !known.includes(select.value + "/" + v.checkpoint);
+    byId("loadResume").disabled = !run?.resume_step;
+    byId("sampleInfo").textContent = sample ? "Step " + sample.step + " · Episode " + sample.episode_index +
+      " · Frame " + sample.frame_index + " · " + sample.task : "";
+    for (const [id, file, revision] of [
+      ["curve", "generalization_latest.png", v?.latest.step], ["rawLoss", "loss_trend_latest.png", p?.step],
+      ["views", "camera_views_latest.png", sample?.step], ["targets", "action_targets_latest.png", sample?.step]]) {
+      const img = byId(id);
+      img.hidden = !run?.plots.includes(file);
+      if (!img.hidden) {
+        const url = "/plots/" + select.value + "/" + file + "?step=" + revision;
+        if (img.getAttribute("src") !== url) img.src = url;
+      }
+    }
+  }
+  byId("watch").onchange = monitor;
+  byId("loadResume").onclick = () => {
+    const name = byId("watch").value, run = state.experiments[name];
+    byId("mode").value = "resume";
+    byId("experiment").value = name;
+    for (const [id, key] of [["steps","steps"], ["batch","batch_size"], ["workers","workers"], ["save","save_every"],
+      ["interval","eval_every"], ["evalSamples","eval_samples"]]) byId(id).value = run[key];
+    updateBudget();
+    byId("steps").focus();
+  };
+  byId("useBest").onclick = () => {
+    const name = byId("watch").value;
+    byId("checkpoint").value = name + "/" + state.experiments[name].validation_summary.checkpoint;
+    buttons();
+    byId("checkpoint").focus();
+  };
+  byId("trainForm").addEventListener("input", updateBudget);
+  updateBudget();
   function buttons() {
     const job = state?.job;
     const busy = job && ["running", "stopping"].includes(job.status);
@@ -119,6 +227,7 @@
         select.value = known.includes(previous) ? previous : "";
       }
       const job = current.job, log = byId("log");
+      monitor();
       byId("jobStatus").textContent = job ? `${kinds[job.kind]} · ${job.serving ? "已监听 23789" : statuses[job.status]}${job.exit_code ? `（退出码 ${job.exit_code}）` : ""}` : "空闲";
       byId("artifact").textContent = job?.artifact || "—";
       byId("logPath").textContent = job?.log_path || "—";
@@ -155,7 +264,8 @@
     if (kind === "serve" && !window.confirm("请先停用工控机策略，并确认原 π₀.₅ 服务已停止。现在启动 SmolVLA 推理？")) return;
     const inputs = {kind};
     if (kind !== "check") inputs.gpu = num("gpu");
-    if (kind === "train") Object.assign(inputs, {name:byId("experiment").value, steps:num("steps"), batch:num("batch"), workers:num("workers"), save:num("save")});
+    if (kind === "train") Object.assign(inputs, {name:byId("experiment").value, steps:num("steps"), batch:num("batch"), workers:num("workers"), save:num("save"),
+      resume:byId("mode").value === "resume", interval:num("interval"), eval_samples:num("evalSamples")});
     if (kind === "eval" || kind === "serve") inputs.checkpoint = byId("checkpoint").value;
     if (kind === "eval") inputs.samples = num("samples");
     if (kind === "serve") inputs.confirm_robot_idle = true;
@@ -165,7 +275,7 @@
   for (const id of ["check", "smoke", "eval", "serve"]) byId(id).onclick = () => launch(id);
   byId("checkpoint").onchange = buttons;
   byId("stop").onclick = () => {
-    const msg = state.job.kind === "serve" ? "请先停用工控机策略。确认停止本控制台启动的 SmolVLA 服务？" : "确认停止当前任务？未保存的进度将丢失。";
+    const msg = state.job.kind === "serve" ? "请先停用工控机策略。确认停止本控制台启动的 SmolVLA 服务？" : "确认停止当前任务？只能从最近一次保存成功的完整断点继续。";
     if (window.confirm(msg)) mutate("/api/stop", {id:state.job.id});
   };
   refresh();

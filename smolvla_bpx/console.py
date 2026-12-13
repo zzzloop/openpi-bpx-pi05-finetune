@@ -18,6 +18,7 @@ import threading
 from urllib.parse import urlsplit
 
 from smolvla_bpx.dataset import RELEASE
+from smolvla_bpx.monitoring import PLOTS, latest_checkpoint
 from smolvla_bpx.policy import CHECKPOINT_META, MODEL_ROOT, SUBDIR, pretrained_assets
 
 HERE = Path(__file__).resolve().parent
@@ -81,6 +82,41 @@ class Controller:
                 result.append((experiment.name, int(step.name), key))
         return [key for _, _, key in sorted(result, key=lambda item: (item[0], -item[1]))]
 
+    def monitor_file(self, name, file):
+        if not NAME.fullmatch(name) or file not in (*PLOTS, "progress.json", "validation_summary.json", "preview.json"):
+            raise ValueError("Invalid monitor path")
+        path = self.root / name / "monitoring" / file
+        if any(p.is_symlink() for p in (path.parent.parent, path.parent, path)):
+            raise ValueError("Invalid monitor directory")
+        return path
+
+    def experiments(self):
+        result = {}
+        if not self.root.is_dir():
+            return result
+        for run in self.root.iterdir():
+            if not NAME.fullmatch(run.name) or run.is_symlink() or not run.is_dir():
+                continue
+            try:
+                info = (run / "run.json")
+                if not info.is_file() or info.is_symlink():
+                    continue
+                meta = json.loads(info.read_text(encoding="utf-8"))
+                item = {key: meta.get(key) for key in ("batch_size", "steps", "workers", "eval_every", "eval_samples", "save_every")}
+                try:
+                    item["resume_step"] = int(latest_checkpoint(run).name)
+                except ValueError:
+                    item["resume_step"] = None
+                for key in ("progress", "validation_summary", "preview"):
+                    path = self.monitor_file(run.name, key + ".json")
+                    if path.is_file():
+                        item[key] = json.loads(path.read_text(encoding="utf-8"))
+                item["plots"] = [file for file in PLOTS if self.monitor_file(run.name, file).is_file()]
+                result[run.name] = item
+            except (OSError, ValueError, AttributeError):
+                continue
+        return result
+
     def _launch_options(self, data):
         kind = data.get("kind")
         if kind not in ("check", "smoke", "train", "eval", "serve"):
@@ -100,6 +136,7 @@ class Controller:
             if kind == "smoke":
                 name = f"smoke_{datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(2)}"
                 steps, batch, workers, save = 2, 2, 0, 2
+                interval, samples = 2, 2
             else:
                 name = data.get("name")
                 if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -108,11 +145,25 @@ class Controller:
                 batch = validate_integer(data, "batch", 1, 256, 4)
                 workers = validate_integer(data, "workers", 0, 64, 4)
                 save = validate_integer(data, "save", 1, 1_000_000, 2000)
+                interval = validate_integer(data, "interval", 1, 1_000_000, 250)
+                samples = validate_integer(data, "eval_samples", 1, 512, 24)
             artifact = self.root / name
-            if artifact.exists() or artifact.is_symlink():
+            if kind == "train" and data.get("resume") is True:
+                if artifact.is_symlink() or not artifact.is_dir():
+                    raise ValueError("原实验目录不存在")
+                latest = latest_checkpoint(artifact)
+                public_checkpoint(self.root, f"{name}/{latest.name}")
+                if steps <= int(latest.name):
+                    raise ValueError(f"续训总步数需大于 {int(latest.name)}")
+                original = json.loads((latest / CHECKPOINT_META).read_text(encoding="utf-8"))
+                if (batch, interval, samples) != (original["batch_size"], original["eval_every"], original["eval_samples"]):
+                    raise ValueError("续训必须保持原实验的 BS、验证间隔和固定样本数")
+                argv += ["--resume", "--seed", str(original["seed"])]
+            elif artifact.exists() or artifact.is_symlink():
                 raise ValueError(f"实验名已存在，不覆盖：{artifact}")
             argv += ["--name", name, "--steps", str(steps), "--batch-size", str(batch),
-                     "--workers", str(workers), "--save-every", str(save)]
+                     "--workers", str(workers), "--save-every", str(save),
+                     "--eval-every", str(interval), "--eval-samples", str(samples)]
         if kind in ("eval", "serve"):
             checkpoint = public_checkpoint(self.root, data.get("checkpoint"))
             argv += ["--checkpoint", str(checkpoint)]
@@ -220,7 +271,8 @@ class Controller:
                 result.update(status=status, exit_code=code, log=tail, log_path=str(job["log"]),
                               serving=job["ready"] and status == "running")
         base, vlm = pretrained_assets(self.store)
-        return {"job": result, "checkpoints": self.checkpoints(), "models": str(self.root), "release": str(self.release),
+        return {"job": result, "checkpoints": self.checkpoints(), "experiments": self.experiments(),
+                "models": str(self.root), "release": str(self.release),
                 "assets": all(path.is_file() for path in (base / "model.safetensors", vlm / "config.json"))}
 
 
@@ -229,7 +281,7 @@ class Requests(BaseHTTPRequestHandler):
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
-        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Content-Type", content_type if content_type == "image/png" else content_type + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -246,6 +298,15 @@ class Requests(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/":
             return self.reply(200, self.server.page, content_type="text/html")
+        if path.startswith("/plots/"):
+            parts = path.split("/")
+            if len(parts) == 4 and parts[-1] in PLOTS:
+                try:
+                    image = self.server.controller.monitor_file(parts[2], parts[3]).read_bytes()
+                    return self.reply(200, image, content_type="image/png")
+                except (OSError, ValueError):
+                    pass
+            return self.reply(404, {"error": "未找到训练图表"})
         if path == "/api/state":
             try:
                 state = self.server.controller.state()

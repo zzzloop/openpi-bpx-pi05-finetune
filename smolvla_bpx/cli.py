@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import re
 import tempfile
 import time
@@ -13,6 +14,7 @@ import time
 import numpy as np
 
 from openpi.policies import bpx_constants as bpx
+from smolvla_bpx import monitoring as monitor
 from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON, RELEASE, REPO_ID, STATE
 from smolvla_bpx.dataset import inspect_release, normalization, open_dataset
 from smolvla_bpx.policy import BASE_REPO, BASE_REVISION, CHECKPOINT_META, MODEL_ROOT, SUBDIR, VLM_REPO, VLM_REVISION
@@ -69,11 +71,14 @@ def _batch(raw, device):
     return batch
 
 
-def _write_checkpoint(run_dir, step, policy, metadata):
+def _write_checkpoint(run_dir, step, policy, metadata, state):
+    import torch
+
     destination = run_dir / f"{step:06d}"
     with tempfile.TemporaryDirectory(dir=run_dir, prefix=f".{step}.partial-") as tmp:
         staging = Path(tmp) / "checkpoint"
         policy.save_pretrained(staging)
+        torch.save(state, staging / monitor.STATE_FILE)
         (staging / CHECKPOINT_META).write_text(
             json.dumps({**metadata, "step": step}, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
@@ -83,29 +88,39 @@ def _write_checkpoint(run_dir, step, policy, metadata):
 
 
 def train(args):
-    import torch
-
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", args.name) or args.name == "_base":
         raise ValueError("Experiment name must be a single safe directory name")
+    run_dir = args.store_root / SUBDIR / args.name
+    if run_dir.is_symlink() or (args.resume and not run_dir.is_dir()):
+        raise ValueError("Expected an existing local run for resume; symlinks are not allowed")
+    run_dir.mkdir(parents=True, exist_ok=args.resume)
+    # Prevent two terminals from appending to the same experiment on Linux.
+    with (run_dir / ".train.lock").open("a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _train_run(args, run_dir)
+
+
+def _train_run(args, run_dir):
+    import torch
+
     release = _release(args)
     device = _device(args.device)
     torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed % (2**32))
     dataset = open_dataset(release, release.split["train_episodes"])
+    validation = open_dataset(release, release.split["validation_episodes"])
     stats = normalization(dataset.stats)
     base, vlm = pretrained_assets(args.store_root)
-    policy = make_policy(base, vlm, stats, device, warm_start=True)
-    policy.train()
     if args.batch_size > len(dataset):
         raise ValueError("Batch size exceeds the training split")
-    loader = torch.utils.data.DataLoader(
-        dataset, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, drop_last=True,
-        pin_memory=device.type == "cuda", persistent_workers=args.workers > 0,
-        generator=torch.Generator().manual_seed(args.seed),
-    )
-    optimizer = policy.config.get_optimizer_preset().build(policy.get_optim_params())
-    scheduler = policy.config.get_scheduler_preset().build(optimizer, args.steps)
-    run_dir = args.store_root / SUBDIR / args.name
-    run_dir.mkdir(parents=True, exist_ok=False)
+    plan = monitor.protocol(release, args.eval_samples, args.seed, args.batch_size, args.eval_every)
+    folder = run_dir / "monitoring"
+    folder.mkdir(exist_ok=True)
+    source = monitor.latest_checkpoint(run_dir) if args.resume else None
+    previous = json.loads((source / CHECKPOINT_META).read_text(encoding="utf-8")) if source else None
     run_info = {
         "schema_version": 1,
         "action_representation": "bpx_absolute18",
@@ -122,13 +137,41 @@ def train(args):
         "vlm_assets": {"repo": VLM_REPO, "revision": VLM_REVISION},
         "versions": {name: version(name) for name in ("lerobot", "torch", "transformers", "av")},
         "seed": args.seed, "batch_size": args.batch_size, "steps": args.steps,
+        "schedule_steps": previous["schedule_steps"] if previous else args.steps,
+        "workers": args.workers, "save_every": args.save_every, "eval_every": args.eval_every,
+        "eval_samples": args.eval_samples, "train_frames": len(dataset), "sampler_version": "seed_plus_epoch_v1",
         "normalization": {key: {stat: values.tolist() for stat, values in fields.items()} for key, fields in stats.items()},
     }
-    (run_dir / "run.json").write_text(json.dumps(run_info, indent=2, allow_nan=False), encoding="utf-8")
+    if source:
+        if args.steps <= int(source.name):
+            raise ValueError(f"总 steps 要大于当前断点 {int(source.name)}")
+        changed = [key for key, value in run_info.items() if key not in {"steps", "workers", "save_every"}
+                   and previous.get(key) != value]
+        if changed or json.loads((folder / "protocol.json").read_text(encoding="utf-8")) != plan:
+            raise ValueError(f"Resume settings differ from the original run: {changed or ['validation protocol']}")
+    policy = make_policy(source or base, vlm, stats, device, warm_start=not args.resume)
+    policy.train()
+    optimizer = policy.config.get_optimizer_preset().build(policy.get_optim_params())
+    scheduler = policy.config.get_scheduler_preset().build(optimizer, run_info["schedule_steps"])
+    completed, history, losses = 0, [], []
+    if source:
+        completed, history = monitor.restore(source, optimizer, scheduler, device)
+        losses = monitor.resume_log(run_dir / "loss.jsonl", completed)
+        monitor.publish_history(folder, history)
+        print(f"Resumed model, optimizer, scheduler and sampling position from {source}", flush=True)
+    else:
+        monitor.save_json(folder / "protocol.json", plan)
+    monitor.save_json(run_dir / "run.json", run_info)
+    loader = torch.utils.data.DataLoader(
+        dataset, batch_sampler=monitor.EpochBatches(len(dataset), args.batch_size, args.seed, completed),
+        num_workers=args.workers, pin_memory=device.type == "cuda", persistent_workers=args.workers > 0,
+        generator=torch.Generator().manual_seed(args.seed),
+    )
     batches = iter(loader)
+    print(f"Fixed eval: {len(plan['train'])} full windows per split, every {args.eval_every} updates", flush=True)
     started = time.monotonic()
-    with (run_dir / "loss.jsonl").open("w", encoding="utf-8", buffering=1) as log:
-        for step in range(1, args.steps + 1):
+    with (run_dir / "loss.jsonl").open("a", encoding="utf-8", buffering=1) as log:
+        for step in range(completed + 1, args.steps + 1):
             try:
                 raw = next(batches)
             except StopIteration:
@@ -136,10 +179,10 @@ def train(args):
                 raw = next(batches)
             optimizer.zero_grad(set_to_none=True)
             batch = _batch(raw, device)
-            if step == 1:
+            if step == completed + 1:
                 valid = (~raw["action_is_pad"]).sum(dim=-1).tolist()
                 print(f"First batch valid action steps (out of {HORIZON}): {valid}", flush=True)
-            loss, _ = policy(batch)
+            loss = policy(batch)[0]
             value = float(loss.detach())
             if not np.isfinite(value):
                 raise FloatingPointError(f"Non-finite SmolVLA loss at step {step}")
@@ -148,12 +191,36 @@ def train(args):
                                            error_if_nonfinite=True)
             optimizer.step()
             scheduler.step()
+            del batch, loss
             row = {"step": step, "loss": value, "lr": scheduler.get_last_lr()[0]}
+            losses.append(value)
             log.write(json.dumps(row, allow_nan=False) + "\n")
-            if step == 1 or step % 50 == 0:
+            if step == completed + 1 or step % 10 == 0 or step == args.steps:
                 print(f"[{step}/{args.steps}] loss={value:.6g} elapsed={time.monotonic()-started:.1f}s", flush=True)
-            if step % args.save_every == 0 or step == args.steps:
-                _write_checkpoint(run_dir, step, policy, run_info)
+            regular = step % args.save_every == 0 or step == args.steps
+            evaluate = step % args.eval_every == 0 or step == args.steps
+            improved = False
+            if evaluate:
+                metrics = monitor.compare(policy, device, {"train": dataset, "validation": validation}, plan, _batch)
+                improved = not history or metrics["val_loss"] < min(r["val_loss"] for r in history)
+                history.append({"step": step, **metrics})
+                print(f"[eval {step}] train_ref={metrics['train_eval_loss']:.6g} val={metrics['val_loss']:.6g} "
+                      f"gap={metrics['gap']:+.6g} best={improved}", flush=True)
+            if regular or improved:
+                _write_checkpoint(run_dir, step, policy, run_info,
+                                  monitor.training_state(optimizer, scheduler, step, history, device))
+            if evaluate:
+                monitor.publish_history(folder, history)
+                if monitor.summary(history)["warning"]:
+                    logging.warning(monitor.summary(history)["warning"])
+            if step == completed + 1 or evaluate or regular or step % 50 == 0:
+                monitor.write_curves(folder, losses, history)
+                if step == completed + 1 or evaluate or regular:
+                    monitor.write_preview(folder, raw, step)
+            if step == completed + 1 or evaluate or regular or step % 10 == 0:
+                monitor.save_json(folder / "progress.json", {**row, "total_steps": args.steps,
+                                  "samples": step * args.batch_size, "equivalent_epochs": step * args.batch_size / len(dataset)})
+            del raw
 
 
 def replay(args):
@@ -246,6 +313,9 @@ def main():
     fit.add_argument("--batch-size", type=_positive, default=4)
     fit.add_argument("--workers", type=int, default=4)
     fit.add_argument("--save-every", type=_positive, default=2000)
+    fit.add_argument("--eval-every", type=_positive, default=250)
+    fit.add_argument("--eval-samples", type=_positive, default=24)
+    fit.add_argument("--resume", action="store_true", help="Continue from the latest complete checkpoint of --name")
     for command in (fit, evaluate):
         command.add_argument("--seed", type=int, default=42)
     for command in (evaluate, server):
