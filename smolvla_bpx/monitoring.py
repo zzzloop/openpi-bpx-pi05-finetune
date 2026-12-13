@@ -146,12 +146,13 @@ def _chart(draw, bounds, curves, title, best_step=None):
         draw.text((xp(s) - 8, bottom + 6), str(s), fill="#375461")
 
 
-def write_curves(folder, losses, history):
+def write_curves(folder, losses, history, *, method="baseline"):
     from PIL import Image, ImageDraw
 
     loss_plot = Image.new("RGB", (1060, 320), "white")
     _chart(ImageDraw.Draw(loss_plot), (0, 0, *loss_plot.size),
-           [(list(range(1, len(losses) + 1)), losses, "#17655c", "Train loss")], "Training / raw loss by update")
+           [(list(range(1, len(losses) + 1)), losses, "#17655c", "Train loss")],
+           "QDFM total loss / 3 ordinary : 1 aligned" if method == "qdfm" else "Training / raw loss by update")
     atomic_write(folder / PLOTS[0], loss_plot.save)
     if not history:
         return

@@ -122,6 +122,28 @@ def test_training_ui_and_resume_share_a_fixed_validation_protocol(tmp_path):
         controller._launch_options({**data, "resume": True, "batch": 4})
     with pytest.raises(ValueError, match="总步数"):
         controller._launch_options({**data, "resume": True, "steps": 500})
+    with pytest.raises(ValueError, match="训练方法"):
+        controller._launch_options({**data, "resume": True, "method": "qdfm"})
+
+
+def test_paired_methods_validate_recipe_and_exercise_the_fourth_update(tmp_path):
+    controller = prepared(tmp_path)
+    for method in ("matched_cfm", "qdfm"):
+        for kind in ("check", "smoke", "train"):
+            _, _, argv, _ = controller._launch_options(
+                {"kind": kind, "method": method, "name": "fresh", "batch": 144, "workers": 32})
+            assert argv[argv.index("--method") + 1] == method
+            if kind == "smoke":
+                assert "--paired-smoke" in argv
+                assert argv[argv.index("--steps") + 1] == "4"
+                assert argv[argv.index("--batch-size") + 1] == "8"
+            if kind == "train":
+                assert "--paired-smoke" not in argv
+                assert argv[argv.index("--batch-size") + 1] == "144"
+        with pytest.raises(ValueError, match="倍数"):
+            controller._launch_options({"kind": "train", "method": method, "name": "fresh", "batch": 145})
+    with pytest.raises(ValueError, match="不支持"):
+        controller._launch_options({"kind": "train", "method": "typo"})
 
 
 def test_http_isolated_status_and_csrf_guard(tmp_path):

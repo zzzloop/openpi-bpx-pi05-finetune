@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from smolvla_bpx.dataset import RELEASE
 from smolvla_bpx.monitoring import PLOTS, latest_checkpoint
+from smolvla_bpx.qdfm import METHODS
 from smolvla_bpx.policy import CHECKPOINT_META, MODEL_ROOT, SUBDIR, pretrained_assets
 
 HERE = Path(__file__).resolve().parent
@@ -83,7 +84,7 @@ class Controller:
         return [key for _, _, key in sorted(result, key=lambda item: (item[0], -item[1]))]
 
     def monitor_file(self, name, file):
-        if not NAME.fullmatch(name) or file not in (*PLOTS, "progress.json", "validation_summary.json", "preview.json"):
+        if not NAME.fullmatch(name) or file not in (*PLOTS, "progress.json", "validation_summary.json", "preview.json", "last_quad.json"):
             raise ValueError("Invalid monitor path")
         path = self.root / name / "monitoring" / file
         if any(p.is_symlink() for p in (path.parent.parent, path.parent, path)):
@@ -103,11 +104,13 @@ class Controller:
                     continue
                 meta = json.loads(info.read_text(encoding="utf-8"))
                 item = {key: meta.get(key) for key in ("batch_size", "steps", "workers", "eval_every", "eval_samples", "save_every")}
+                item["method"] = meta.get("method", "baseline")
+                item["paired_smoke"] = meta.get("paired_smoke", False)
                 try:
                     item["resume_step"] = int(latest_checkpoint(run).name)
                 except ValueError:
                     item["resume_step"] = None
-                for key in ("progress", "validation_summary", "preview"):
+                for key in ("progress", "validation_summary", "preview", "last_quad"):
                     path = self.monitor_file(run.name, key + ".json")
                     if path.is_file():
                         item[key] = json.loads(path.read_text(encoding="utf-8"))
@@ -131,12 +134,20 @@ class Controller:
         argv = ["--store-root", str(self.store), "train" if kind == "smoke" else kind]
         if kind != "serve":
             argv += ["--release", str(self.release)]
+        method = data.get("method", "baseline")
+        if method not in METHODS:
+            raise ValueError("不支持的 SmolVLA 训练方法")
+        if kind in ("check", "smoke", "train") and method != "baseline":
+            argv += ["--method", method]
         artifact = None
         if kind in ("smoke", "train"):
             if kind == "smoke":
                 name = f"smoke_{datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(2)}"
                 steps, batch, workers, save = 2, 2, 0, 2
                 interval, samples = 2, 2
+                if method != "baseline":
+                    steps, batch, save, interval = 4, 8, 4, 4
+                    argv.append("--paired-smoke")
             else:
                 name = data.get("name")
                 if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -147,6 +158,8 @@ class Controller:
                 save = validate_integer(data, "save", 1, 1_000_000, 2000)
                 interval = validate_integer(data, "interval", 1, 1_000_000, 250)
                 samples = validate_integer(data, "eval_samples", 1, 512, 24)
+                if method != "baseline" and (batch % 4 or steps < 4):
+                    raise ValueError("四元组训练要求 BS 为 4 的倍数，至少训练 4 步")
             artifact = self.root / name
             if kind == "train" and data.get("resume") is True:
                 if artifact.is_symlink() or not artifact.is_dir():
@@ -156,6 +169,8 @@ class Controller:
                 if steps <= int(latest.name):
                     raise ValueError(f"续训总步数需大于 {int(latest.name)}")
                 original = json.loads((latest / CHECKPOINT_META).read_text(encoding="utf-8"))
+                if original.get("method", "baseline") != method or original.get("paired_smoke"):
+                    raise ValueError("续训不能切换训练方法，也不能从四元组预检续训")
                 if (batch, interval, samples) != (original["batch_size"], original["eval_every"], original["eval_samples"]):
                     raise ValueError("续训必须保持原实验的 BS、验证间隔和固定样本数")
                 argv += ["--resume", "--seed", str(original["seed"])]

@@ -15,6 +15,7 @@ import numpy as np
 
 from openpi.policies import bpx_constants as bpx
 from smolvla_bpx import monitoring as monitor
+from smolvla_bpx import qdfm
 from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON, RELEASE, REPO_ID, STATE
 from smolvla_bpx.dataset import inspect_release, normalization, open_dataset
 from smolvla_bpx.policy import BASE_REPO, BASE_REVISION, CHECKPOINT_META, MODEL_ROOT, SUBDIR, VLM_REPO, VLM_REVISION
@@ -38,6 +39,8 @@ def _release(args):
     release = inspect_release(location, split)
     print(f"BPX v2.1 · {location} · {len(release.split['train_episodes'])} train / "
           f"{len(release.split['validation_episodes'])} validation · {release.info['fps']} Hz", flush=True)
+    if getattr(args, "command", None) == "check" and args.method != "baseline":
+        qdfm.reviewed_quads(release)
     return release
 
 
@@ -90,6 +93,11 @@ def _write_checkpoint(run_dir, step, policy, metadata, state):
 def train(args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", args.name) or args.name == "_base":
         raise ValueError("Experiment name must be a single safe directory name")
+    if getattr(args, "method", "baseline") != "baseline":
+        if args.batch_size % 4 or args.steps < 4:
+            raise ValueError("Paired recipes require BS divisible by 4 and at least 4 steps")
+        if args.paired_smoke and (args.resume or args.batch_size != 8 or args.steps != 4):
+            raise ValueError("Paired smoke must be a separate run with BS=8 and four updates")
     run_dir = args.store_root / SUBDIR / args.name
     if run_dir.is_symlink() or (args.resume and not run_dir.is_dir()):
         raise ValueError("Expected an existing local run for resume; symlinks are not allowed")
@@ -106,6 +114,9 @@ def _train_run(args, run_dir):
     import torch
 
     release = _release(args)
+    method = getattr(args, "method", "baseline")
+    paired = method != "baseline"
+    quads = qdfm.reviewed_quads(release) if paired else None
     device = _device(args.device)
     torch.manual_seed(args.seed)
     random.seed(args.seed)
@@ -142,6 +153,12 @@ def _train_run(args, run_dir):
         "eval_samples": args.eval_samples, "train_frames": len(dataset), "sampler_version": "seed_plus_epoch_v1",
         "normalization": {key: {stat: values.tolist() for stat, values in fields.items()} for key, fields in stats.items()},
     }
+    if paired:
+        run_info.update(qdfm.recipe_metadata(release, method), paired_smoke=args.paired_smoke)
+        if run_info["versions"]["lerobot"] != "0.3.3":
+            raise ValueError("Paired recipes are bound to the LeRobot 0.3.3 prefix and attention contracts")
+    elif source and previous.get("method", "baseline") != "baseline":
+        raise ValueError("Cannot resume a paired checkpoint as the original SmolVLA baseline")
     if source:
         if args.steps <= int(source.name):
             raise ValueError(f"总 steps 要大于当前断点 {int(source.name)}")
@@ -150,6 +167,10 @@ def _train_run(args, run_dir):
         if changed or json.loads((folder / "protocol.json").read_text(encoding="utf-8")) != plan:
             raise ValueError(f"Resume settings differ from the original run: {changed or ['validation protocol']}")
     policy = make_policy(source or base, vlm, stats, device, warm_start=not args.resume)
+    if paired:
+        qdfm.enable_text_qk(policy)
+        print(f"SmolVLA {method} · 3 ordinary : 1 aligned · {args.batch_size // 4} quadruples per aligned step "
+              "· last two text layers Q/K trainable", flush=True)
     policy.train()
     optimizer = policy.config.get_optimizer_preset().build(policy.get_optim_params())
     scheduler = policy.config.get_scheduler_preset().build(optimizer, run_info["schedule_steps"])
@@ -162,8 +183,11 @@ def _train_run(args, run_dir):
     else:
         monitor.save_json(folder / "protocol.json", plan)
     monitor.save_json(run_dir / "run.json", run_info)
+    sampler = (qdfm.QuadBatches(release, quads, args.batch_size, args.seed, completed, args.steps,
+                               smoke=args.paired_smoke) if paired
+               else monitor.EpochBatches(len(dataset), args.batch_size, args.seed, completed))
     loader = torch.utils.data.DataLoader(
-        dataset, batch_sampler=monitor.EpochBatches(len(dataset), args.batch_size, args.seed, completed),
+        qdfm.IndexedWindows(dataset) if paired else dataset, batch_sampler=sampler,
         num_workers=args.workers, pin_memory=device.type == "cuda", persistent_workers=args.workers > 0,
         generator=torch.Generator().manual_seed(args.seed),
     )
@@ -182,8 +206,17 @@ def _train_run(args, run_dir):
             if step == completed + 1:
                 valid = (~raw["action_is_pad"]).sum(dim=-1).tolist()
                 print(f"First batch valid action steps (out of {HORIZON}): {valid}", flush=True)
-            loss = policy(batch)[0]
+            aligned = paired and step % 4 == 0
+            if ("attention_edges" in raw) != aligned:
+                raise ValueError("QDFM batch schedule and sampler disagree")
+            components = {}
+            if aligned and method == "qdfm":
+                loss, components = qdfm.objective(policy, batch, raw["attention_edges"], verify=args.paired_smoke)
+            else:
+                loss = policy(batch)[0]
             value = float(loss.detach())
+            if paired and not components:
+                components = dict(cfm_loss=value, nc_dfm_loss=0., attn_sem_loss=0., attn_swap_loss=0.)
             if not np.isfinite(value):
                 raise FloatingPointError(f"Non-finite SmolVLA loss at step {step}")
             loss.backward()
@@ -193,10 +226,14 @@ def _train_run(args, run_dir):
             scheduler.step()
             del batch, loss
             row = {"step": step, "loss": value, "lr": scheduler.get_last_lr()[0]}
+            if paired:
+                row.update(components, aligned=aligned)
             losses.append(value)
             log.write(json.dumps(row, allow_nan=False) + "\n")
             if step == completed + 1 or step % 10 == 0 or step == args.steps:
                 print(f"[{step}/{args.steps}] loss={value:.6g} elapsed={time.monotonic()-started:.1f}s", flush=True)
+            if method == "qdfm" and aligned and (step == 4 or step % 20 == 0):
+                print(f"[QDFM {step}] " + " ".join(f"{k}={v:.6g}" for k, v in components.items()), flush=True)
             regular = step % args.save_every == 0 or step == args.steps
             evaluate = step % args.eval_every == 0 or step == args.steps
             improved = False
@@ -214,10 +251,12 @@ def _train_run(args, run_dir):
                 if monitor.summary(history)["warning"]:
                     logging.warning(monitor.summary(history)["warning"])
             if step == completed + 1 or evaluate or regular or step % 50 == 0:
-                monitor.write_curves(folder, losses, history)
+                monitor.write_curves(folder, losses, history, method=method)
                 if step == completed + 1 or evaluate or regular:
                     monitor.write_preview(folder, raw, step)
-            if step == completed + 1 or evaluate or regular or step % 10 == 0:
+            if step == completed + 1 or evaluate or regular or step % 10 == 0 or aligned:
+                if method == "qdfm" and aligned:
+                    monitor.save_json(folder / "last_quad.json", row)
                 monitor.save_json(folder / "progress.json", {**row, "total_steps": args.steps,
                                   "samples": step * args.batch_size, "equivalent_epochs": step * args.batch_size / len(dataset)})
             del raw
@@ -302,6 +341,9 @@ def main():
     fit = commands.add_parser("train", help="Directly fine-tune SmolVLA without a Stage-1 run")
     evaluate = commands.add_parser("eval", help="Offline replay on the validation split; never sends robot commands")
     server = commands.add_parser("serve", help="Serve the existing BPX wire protocol")
+    for command in (fit, check):
+        command.add_argument("--method", choices=qdfm.METHODS, default="baseline")
+    fit.add_argument("--paired-smoke", action="store_true", help="Check reviewed edges and gradients in a 4-step test")
     for command in (check, fit, evaluate):
         command.add_argument("--release", type=Path, default=RELEASE)
         command.add_argument("--dataset-root", type=Path)

@@ -41,9 +41,9 @@
 <body>
 <main>
   <header>
-    <span class="label">BPX LAB · BASELINE</span>
+    <span class="label">BPX LAB · SMOLVLA</span>
     <h1>SmolVLA 对照控制台</h1>
-    <p>原版 SmolVLA 微调 · 不使用 QDFM。固定验证只做前向计算，不参与训练更新。</p>
+    <p>独立单卡实验。各组用同一固定验证方法比较基础流匹配损失，不把辅助损失加入验证。</p>
   </header>
   <section class="panel">
     <div class="row"><h2>01 · 数据与训练</h2><span id="assets">正在检查基础权重…</span></div>
@@ -51,6 +51,11 @@
     <p>模型目录：<code id="models">—</code></p>
     <form id="trainForm">
       <div class="grid">
+        <label class="wide">训练方法<select id="method">
+          <option value="baseline">原版 SmolVLA · 均匀采样</option>
+          <option value="matched_cfm">配对对照 · 仅 CFM</option>
+          <option value="qdfm">QDFM · NC-DFM + Attention</option>
+        </select></label>
         <label>训练模式<select id="mode"><option value="new">新实验</option><option value="resume">断点续训</option></select></label>
         <label class="wide">实验名<input id="experiment" value="replay15_v001" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}"></label>
         <label>物理 GPU 编号<input id="gpu" type="number" min="0" max="63" value="2" required></label>
@@ -62,6 +67,7 @@
         <label>每侧固定样本数<input id="evalSamples" type="number" min="1" max="512" value="24" required></label>
       </div>
       <p class="hint" id="budget"></p>
+      <p class="hint" id="methodHint"></p>
       <p class="hint">常规保存、验证创新低和最后一步都会写入完整断点。续训请先在下方监控中选择原实验，再点「载入续训设置」。</p>
       <div class="buttons">
         <button id="check" type="button" disabled>核对数据与划分</button>
@@ -82,6 +88,7 @@
     </div>
     <progress id="progress" max="1" value="0"></progress>
     <p class="hint" id="summary"></p>
+    <p class="hint" id="quadLoss"></p>
     <p id="warning" role="status"></p>
     <div class="buttons">
       <button id="useBest" disabled>选中验证最优权重</button>
@@ -126,7 +133,17 @@
   const statuses = {running:"运行中", stopping:"正在停止", stopped:"已停止", completed:"已完成", failed:"失败"};
   const format = (n) => Number.isFinite(n) ? n.toPrecision(5) : "—";
   let watchedJob = null;
+  const methods = {baseline:"原版 SmolVLA", matched_cfm:"配对对照 CFM", qdfm:"SmolVLA + QDFM"};
   function updateBudget() {
+    const method = byId("method").value, paired = method !== "baseline";
+    byId("batch").min = paired ? "4" : "1";
+    byId("batch").step = paired ? "4" : "1";
+    byId("steps").min = paired ? "4" : "1";
+    byId("smoke").textContent = paired ? "GPU 预检 · 4 步" : "GPU 预检 · 2 步";
+    byId("methodHint").textContent = paired ?
+      "自动读取数据包 reports/quadruples.json · 3 个普通批次 + 1 个对齐批次。BS 须为 4 的倍数。两组都开放最后两层文本注意力 Q/K。" +
+      (method === "qdfm" ? " 对齐批次按组共享噪声和时间，启用 NC-DFM 与注意力监督。" : " 对照组不共享噪声和时间，不加辅助损失。")
+      : "均匀打乱训练帧，仅使用原版训练目标。";
     const samples = num("steps") * num("batch");
     byId("budget").textContent = Number.isFinite(samples) ? "训练样本预算：" + samples.toLocaleString() +
       " 个动作窗口起点（总 steps × BS，含已完成部分）" : "";
@@ -154,13 +171,18 @@
     byId("gap").textContent = format(v?.latest.gap);
     byId("best").textContent = v?.best_step ?? "—";
     byId("summary").textContent = run ? [
+      methods[run.method] || run.method,
       p ? "已采样 " + p.samples.toLocaleString() + " · 约 " + p.equivalent_epochs.toFixed(2) + " epoch" : "暂无训练指标",
       v ? "最近验证 " + v.latest.step + " 步 · 历史最低 " + format(v.best_val_loss) : "暂无固定验证",
       run.resume_step ? "可恢复至 " + run.resume_step + " 步" : "没有完整续训断点"
     ].join("  /  ") : "开始新实验后，这里会显示训练与验证记录。";
     byId("warning").textContent = v?.warning || "";
+    const quad = run?.last_quad;
+    byId("quadLoss").textContent = quad ? "最近对齐批次 " + quad.step + " · CFM " + format(quad.cfm_loss) +
+      " · NC-DFM " + format(quad.nc_dfm_loss) + " · 语义注意力 " + format(quad.attn_sem_loss) +
+      " · 交换注意力 " + format(quad.attn_swap_loss) + " · 总损失 " + format(quad.loss) : "";
     byId("useBest").disabled = !v || !known.includes(select.value + "/" + v.checkpoint);
-    byId("loadResume").disabled = !run?.resume_step;
+    byId("loadResume").disabled = !run?.resume_step || run.paired_smoke;
     byId("sampleInfo").textContent = sample ? "Step " + sample.step + " · Episode " + sample.episode_index +
       " · Frame " + sample.frame_index + " · " + sample.task : "";
     for (const [id, file, revision] of [
@@ -178,6 +200,7 @@
   byId("loadResume").onclick = () => {
     const name = byId("watch").value, run = state.experiments[name];
     byId("mode").value = "resume";
+    byId("method").value = run.method;
     byId("experiment").value = name;
     for (const [id, key] of [["steps","steps"], ["batch","batch_size"], ["workers","workers"], ["save","save_every"],
       ["interval","eval_every"], ["evalSamples","eval_samples"]]) byId(id).value = run[key];
@@ -191,6 +214,14 @@
     byId("checkpoint").focus();
   };
   byId("trainForm").addEventListener("input", updateBudget);
+  byId("method").addEventListener("change", () => {
+    byId("mode").value = "new";
+    const method = byId("method").value;
+    if (/^(replay15|smol_qdfm|smol_matched_cfm)_v001$/.test(byId("experiment").value)) {
+      byId("experiment").value = method === "baseline" ? "replay15_v001" : "smol_" + method + "_v001";
+    }
+    updateBudget();
+  });
   updateBudget();
   function buttons() {
     const job = state?.job;
@@ -263,6 +294,7 @@
     if (kind === "eval" && !byId("samples").reportValidity()) return;
     if (kind === "serve" && !window.confirm("请先停用工控机策略，并确认原 π₀.₅ 服务已停止。现在启动 SmolVLA 推理？")) return;
     const inputs = {kind};
+    if (["train", "check", "smoke"].includes(kind)) inputs.method = byId("method").value;
     if (kind !== "check") inputs.gpu = num("gpu");
     if (kind === "train") Object.assign(inputs, {name:byId("experiment").value, steps:num("steps"), batch:num("batch"), workers:num("workers"), save:num("save"),
       resume:byId("mode").value === "resume", interval:num("interval"), eval_samples:num("evalSamples")});
