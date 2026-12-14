@@ -86,6 +86,15 @@ def open_dataset(release: Release, episodes: list[int]):
     return dataset
 
 
+def heldout_episodes(release: Release) -> list[dict]:
+    """Original dataset episode numbers, not compact indices within the split."""
+    return [
+        {"episode": episode, "frames": release.episodes[episode]["length"],
+         "tasks": release.episodes[episode]["tasks"]}
+        for episode in sorted(release.split["validation_episodes"])
+    ]
+
+
 def normalization(stats: dict) -> dict:
     """Use the per-episode aggregate of the training selection, not metadata-wide stats."""
     result = {}

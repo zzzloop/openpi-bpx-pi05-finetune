@@ -168,6 +168,25 @@ def test_off_cycle_winner_can_replay_and_resume(tmp_path):
         console.public_checkpoint(controller.root, "new/validation_best/../003000")
 
 
+def test_trajectory_uses_a_heldout_episode_and_an_experiment_scoped_output(tmp_path):
+    controller = prepared(tmp_path)
+    key, checkpoint = add_checkpoint(controller.root)
+    controller.trajectory_episodes = lambda: [{"episode": 228, "frames": 65, "tasks": ["test"]}]
+    options = {"kind": "trajectory", "checkpoint": key, "episode": 228, "stride": 15, "gpu": 3}
+    kind, gpu, argv, artifact = controller._launch_options(options)
+    assert kind == "trajectory" and gpu == 3
+    assert argv[2] == "trajectory" and "--host" not in argv
+    assert argv[argv.index("--episode") + 1] == "228"
+    assert argv[argv.index("--stride") + 1] == "15"
+    assert artifact.parent == checkpoint.parent
+    assert console.TRAJECTORY.fullmatch(artifact.name)
+    assert controller.trajectory_file(artifact.parent.name, artifact.name, "trajectory.png") == artifact / "trajectory.png"
+    with pytest.raises(ValueError, match="验证 episode"):
+        controller._launch_options({**options, "episode": 229})
+    with pytest.raises(ValueError, match="stride"):
+        controller._launch_options({**options, "stride": 31})
+
+
 def test_http_isolated_status_and_csrf_guard(tmp_path):
     controller = prepared(tmp_path)
     controller._popen.return_value.poll.return_value = 0
@@ -188,7 +207,8 @@ def test_http_isolated_status_and_csrf_guard(tmp_path):
             code, body = query("GET", "/")
             assert code == 200 and "SmolVLA 对照控制台" in body.decode()
             assert "载入续训设置" in body.decode()
-            _, path = add_checkpoint(controller.root)
+            assert "绘制动作轨迹" in body.decode()
+            key, path = add_checkpoint(controller.root)
             folder = path.parent / "monitoring"
             folder.mkdir()
             (path.parent / "run.json").write_text("{}")
@@ -205,6 +225,20 @@ def test_http_isolated_status_and_csrf_guard(tmp_path):
             assert query("POST", "/api/start", {}, '{"kind":"check"}')[0] == 403
             assert query("POST", "/api/start", headers, '{"kind":"check"}')[0] == 202
             assert controller.state()["job"]["status"] == "completed"
+            controller.trajectory_episodes = lambda: [{"episode": 228, "frames": 65, "tasks": ["test"]}]
+            assert json.loads(query("GET", "/api/trajectory-episodes")[1])["episodes"][0]["episode"] == 228
+            assert query("POST", "/api/start", headers,
+                         json.dumps({"kind": "trajectory", "checkpoint": key, "episode": 228}))[0] == 202
+            output = Path(controller.state()["job"]["artifact"])
+            output.mkdir()
+            (output / "trajectory.png").write_bytes(b"image")
+            (output / "trajectory.csv").write_bytes(b"frame")
+            (output / "not-public.txt").write_bytes(b"private")
+            url = json.loads(query("GET", "/api/state")[1])["last_trajectory"]["url"]
+            assert query("GET", url + "/trajectory.png") == (200, b"image")
+            assert query("GET", url + "/trajectory.csv") == (200, b"frame")
+            assert query("GET", url + "/not-public.txt")[0] == 404
+            assert query("GET", url.replace("/smoke/", "/../") + "/trajectory.png")[0] == 404
         finally:
             web.shutdown()
             server_thread.join(2)

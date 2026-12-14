@@ -17,16 +17,19 @@ import sys
 import threading
 from urllib.parse import urlsplit
 
-from smolvla_bpx.dataset import RELEASE
+from smolvla_bpx.dataset import HORIZON, RELEASE, REPO_ID, heldout_episodes, inspect_release
 from smolvla_bpx.monitoring import BEST_DIR, PLOTS, checkpoint_dirs, latest_checkpoint
 from smolvla_bpx.qdfm import METHODS
 from smolvla_bpx.policy import CHECKPOINT_META, MODEL_ROOT, SUBDIR, pretrained_assets
+from smolvla_bpx.trajectory import ARTIFACTS
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
 POLICY_PORT = 23789
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 STEP = re.compile(r"[0-9]{6,}\Z")
+TRAJECTORY = re.compile(r"trajectory_[0-9]{6,}_ep[0-9]+_[0-9a-f]{8}\Z")
+TRAJECTORY_TYPES = dict(zip(ARTIFACTS, ("image/png", "text/csv", "application/json"), strict=True))
 
 
 def validate_integer(data, field, low, high, default):
@@ -69,6 +72,7 @@ class Controller:
         self._popen = popen
         self._lock = threading.Lock()
         self._job = None
+        self._last_trajectory = None
         self._closing = False
 
     def checkpoints(self):
@@ -95,6 +99,21 @@ class Controller:
         path = self.root / name / "monitoring" / file
         if any(p.is_symlink() for p in (path.parent.parent, path.parent, path)):
             raise ValueError("Invalid monitor directory")
+        return path
+
+    def trajectory_episodes(self):
+        try:
+            return heldout_episodes(inspect_release(
+                self.release / REPO_ID, self.release / "reports/validation_split.json", verify_files=False))
+        except (IndexError, KeyError, TypeError) as exc:
+            raise ValueError(f"验证集元数据不完整：{exc}") from exc
+
+    def trajectory_file(self, run, report, file):
+        if not NAME.fullmatch(run) or not TRAJECTORY.fullmatch(report) or file not in TRAJECTORY_TYPES:
+            raise ValueError("Invalid trajectory path")
+        path = self.root / run / report / file
+        if any(p.is_symlink() for p in (path, path.parent, path.parent.parent, self.root)):
+            raise ValueError("Invalid trajectory directory")
         return path
 
     def experiments(self):
@@ -128,7 +147,7 @@ class Controller:
 
     def _launch_options(self, data):
         kind = data.get("kind")
-        if kind not in ("check", "smoke", "train", "eval", "serve"):
+        if kind not in ("check", "smoke", "train", "eval", "trajectory", "serve"):
             raise ValueError("不支持的任务类型")
         if kind != "check":
             if not self.store.is_dir():
@@ -185,14 +204,21 @@ class Controller:
             argv += ["--name", name, "--steps", str(steps), "--batch-size", str(batch),
                      "--workers", str(workers), "--save-every", str(save),
                      "--eval-every", str(interval), "--eval-samples", str(samples)]
-        if kind in ("eval", "serve"):
+        if kind in ("eval", "trajectory", "serve"):
             checkpoint = public_checkpoint(self.root, data.get("checkpoint"))
             argv += ["--checkpoint", str(checkpoint)]
+            run = checkpoint.parent.parent if checkpoint.parent.name == BEST_DIR else checkpoint.parent
             if kind == "eval":
                 samples = validate_integer(data, "samples", 1, 256, 8)
-                run = checkpoint.parent.parent if checkpoint.parent.name == BEST_DIR else checkpoint.parent
                 artifact = run / f"heldout_{checkpoint.name}_{secrets.token_hex(4)}.json"
                 argv += ["--samples-per-episode", str(samples), "--output", str(artifact)]
+            elif kind == "trajectory":
+                episode = validate_integer(data, "episode", 0, 1_000_000, None)
+                stride = validate_integer(data, "stride", 1, HORIZON, HORIZON)
+                if episode not in {row["episode"] for row in self.trajectory_episodes()}:
+                    raise ValueError("请选择划分清单中的验证 episode")
+                artifact = run / f"trajectory_{checkpoint.name}_ep{episode}_{secrets.token_hex(4)}"
+                argv += ["--episode", str(episode), "--stride", str(stride), "--output", str(artifact)]
             else:
                 if data.get("confirm_robot_idle") is not True:
                     raise ValueError("启动前须确认工控机策略已停用")
@@ -292,8 +318,15 @@ class Controller:
                 result = {k: job[k] for k in ("id", "kind", "command", "artifact")}
                 result.update(status=status, exit_code=code, log=tail, log_path=str(job["log"]),
                               serving=job["ready"] and status == "running")
+                if job["kind"] == "trajectory" and code == 0:
+                    output = Path(job["artifact"])
+                    if (output / ARTIFACTS[0]).is_file():
+                        self._last_trajectory = {"url": f"/trajectories/{output.parent.name}/{output.name}",
+                                                 "path": str(output)}
+            last_trajectory = self._last_trajectory
         base, vlm = pretrained_assets(self.store)
-        return {"job": result, "checkpoints": self.checkpoints(), "experiments": self.experiments(),
+        return {"job": result, "last_trajectory": last_trajectory, "checkpoints": self.checkpoints(),
+                "experiments": self.experiments(),
                 "models": str(self.root), "release": str(self.release),
                 "assets": all(path.is_file() for path in (base / "model.safetensors", vlm / "config.json"))}
 
@@ -329,6 +362,20 @@ class Requests(BaseHTTPRequestHandler):
                 except (OSError, ValueError):
                     pass
             return self.reply(404, {"error": "未找到训练图表"})
+        if path.startswith("/trajectories/"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[-1] in TRAJECTORY_TYPES:
+                try:
+                    filename = self.server.controller.trajectory_file(*parts[2:])
+                    return self.reply(200, filename.read_bytes(), content_type=TRAJECTORY_TYPES[parts[-1]])
+                except (OSError, ValueError):
+                    pass
+            return self.reply(404, {"error": "未找到回放文件"})
+        if path == "/api/trajectory-episodes":
+            try:
+                return self.reply(200, {"episodes": self.server.controller.trajectory_episodes()})
+            except (OSError, ValueError) as exc:
+                return self.reply(409, {"error": f"无法读取验证 episode：{exc}"})
         if path == "/api/state":
             try:
                 state = self.server.controller.state()

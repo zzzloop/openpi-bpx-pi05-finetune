@@ -117,7 +117,7 @@ def summary(history):
                         and first["train_eval_loss"] > last["train_eval_loss"] else "")}
 
 
-def _chart(draw, bounds, curves, title, best_step=None):
+def _chart(draw, bounds, curves, title, best_step=None, *, boundaries=()):
     x, y, width, height = bounds
     left, top, right, bottom = x + 72, y + 41, x + width - 28, y + height - 28
     draw.text((x + 10, y + 4), title, fill="#173a42")
@@ -136,6 +136,8 @@ def _chart(draw, bounds, curves, title, best_step=None):
         draw.text((x + 3, pos - 6), f"{y_hi - i * (y_hi - y_lo) / 3:.4g}", fill="#375461")
     if best_step is not None:
         draw.line((xp(best_step), top, xp(best_step), bottom), fill="#73826a", width=2)
+    for step in boundaries:
+        draw.line((xp(step), top, xp(step), bottom), fill="#dbe6e8")
     for i, (steps, values, color, label) in enumerate(curves):
         draw.text((left + 118 * i, y + 21), label, fill=color)
         points = [(xp(s), bottom - (v - y_lo) * (bottom - top) / (y_hi - y_lo))

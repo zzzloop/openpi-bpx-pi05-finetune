@@ -35,6 +35,10 @@
     #progress { width: 100%; accent-color: #17665e; }
     details { margin: 12px 0; } summary { cursor: pointer; }
     .hint { font-size: 13px; margin-top: 10px; overflow-wrap: anywhere; }
+    .trace { margin-top: 16px; padding-top: 14px; border-top: 1px solid #d5dfe2; }
+    .trace h3 { margin: 0 0 8px; font-size: 15px; }
+    .trace a { color: #156963; }
+    .trace img { width: 100%; height: auto; border: 1px solid #e0e8ea; margin-top: 8px; }
     @media (max-width: 500px) { .wide { grid-column: 1 / -1; } }
   </style>
 </head>
@@ -110,10 +114,30 @@
       <label class="wide">SmolVLA Checkpoint<select id="checkpoint" required><option value="">选择一个已保存的 checkpoint</option></select></label>
       <label>回放每条轨迹样本数<input id="samples" type="number" min="1" max="256" value="8" required></label>
     </div>
-    <p>离线回放不连接机器人。推理用 <code>23789</code>，和 π₀.₅ 不能同时占用；切换前先停用工控机策略。</p>
+    <p>「回放验证集」给每条验证轨迹抽样、计算动作误差并保存 JSON。离线回放不连接机器人。</p>
+    <p>兼容推理用 <code>23789</code>，和 π₀.₅ 不能同时占用；切换前先停用工控机策略。</p>
     <div class="buttons">
       <button id="eval" disabled>回放验证集</button>
       <button id="serve" class="primary" disabled>启动兼容推理</button>
+    </div>
+    <div class="trace">
+      <h3>单条验证轨迹 · 示教 vs 模型预测</h3>
+      <div class="grid">
+        <label class="wide">验证 Episode<select id="episode" required><option value="">正在读取划分清单…</option></select></label>
+        <label>每多少帧重新预测<input id="stride" type="number" min="1" max="30" value="30" required></label>
+      </div>
+      <p class="hint" id="traceHint">默认每 30 帧用录制时的图像、指令和状态预测一次；间隔越小，回放耗时越长。</p>
+      <p class="hint" id="episodeNotice" role="status"></p>
+      <div class="buttons"><button id="trajectory" type="button" disabled>绘制动作轨迹</button></div>
+      <div id="traceResult" hidden>
+        <p class="hint">最近完成的回放：蓝线＝示教动作指令，橙线＝模型预测；横轴＝原 episode 帧号。示教指令不是电机实测反馈。</p>
+        <p class="hint"><code id="tracePath"></code></p>
+        <div class="buttons">
+          <a id="traceImageLink" target="_blank" rel="noopener">查看原尺寸 PNG</a>
+          <a id="traceCsv" download="trajectory.csv">下载逐帧 CSV</a>
+        </div>
+        <img id="traceImage" alt="18 维示教动作与预测动作的逐帧折线图">
+      </div>
     </div>
   </section>
   <section class="panel" aria-label="任务状态">
@@ -129,7 +153,7 @@
   const byId = (id) => document.getElementById(id);
   const num = (id) => byId(id).valueAsNumber;
   let state = null, sending = false, incoming = false, assets = false, known = [];
-  const kinds = {check:"数据核对", smoke:"GPU 预检", train:"微调", eval:"验证集回放", serve:"兼容推理"};
+  const kinds = {check:"数据核对", smoke:"GPU 预检", train:"微调", eval:"验证集回放", trajectory:"单条动作轨迹", serve:"兼容推理"};
   const statuses = {running:"运行中", stopping:"正在停止", stopped:"已停止", completed:"已完成", failed:"失败"};
   const format = (n) => Number.isFinite(n) ? n.toPrecision(5) : "—";
   let watchedJob = null;
@@ -228,8 +252,10 @@
     const job = state?.job;
     const busy = job && ["running", "stopping"].includes(job.status);
     byId("check").disabled = !state || sending || !!busy;
-    for (const id of ["smoke", "train", "eval", "serve"]) {
-      byId(id).disabled = !state || sending || !!busy || !assets || (["eval","serve"].includes(id) && !byId("checkpoint").value);
+    for (const id of ["smoke", "train", "eval", "trajectory", "serve"]) {
+      byId(id).disabled = !state || sending || !!busy || !assets ||
+        (["eval","trajectory","serve"].includes(id) && !byId("checkpoint").value) ||
+        (id === "trajectory" && !byId("episode").value);
     }
     byId("stop").disabled = sending || job?.status !== "running";
   }
@@ -241,6 +267,19 @@
     const answer = await reply.json();
     if (!reply.ok) throw new Error(answer.error || `HTTP ${reply.status}`);
     return answer;
+  }
+  async function loadEpisodes() {
+    const select = byId("episode");
+    try {
+      const {episodes} = await request("/api/trajectory-episodes");
+      select.replaceChildren(new Option("选择一条验证轨迹", ""),
+        ...episodes.map(({episode, frames, tasks}) =>
+          new Option("Episode " + episode + " · " + frames + " 帧 · " + tasks.join(" / "), episode)));
+    } catch (error) {
+      select.replaceChildren(new Option("未能加载验证轨迹", ""));
+      byId("episodeNotice").textContent = error.message;
+    }
+    buttons();
   }
   async function refresh() {
     if (incoming) return;
@@ -260,6 +299,16 @@
       }
       const job = current.job, log = byId("log");
       monitor();
+      const trace = current.last_trajectory;
+      if (trace) {
+        const image = trace.url + "/trajectory.png";
+        if (byId("traceImage").getAttribute("src") !== image) {
+          byId("traceImage").src = byId("traceImageLink").href = image;
+          byId("traceCsv").href = trace.url + "/trajectory.csv";
+          byId("tracePath").textContent = trace.path;
+          byId("traceResult").hidden = false;
+        }
+      }
       byId("jobStatus").textContent = job ? `${kinds[job.kind]} · ${job.serving ? "已监听 23789" : statuses[job.status]}${job.exit_code ? `（退出码 ${job.exit_code}）` : ""}` : "空闲";
       byId("artifact").textContent = job?.artifact || "—";
       byId("logPath").textContent = job?.log_path || "—";
@@ -293,25 +342,29 @@
   function launch(kind) {
     if (kind !== "check" && !byId("gpu").reportValidity()) return;
     if (kind === "eval" && !byId("samples").reportValidity()) return;
+    if (kind === "trajectory" && (!byId("episode").reportValidity() || !byId("stride").reportValidity())) return;
     if (kind === "serve" && !window.confirm("请先停用工控机策略，并确认原 π₀.₅ 服务已停止。现在启动 SmolVLA 推理？")) return;
     const inputs = {kind};
     if (["train", "check", "smoke"].includes(kind)) inputs.method = byId("method").value;
     if (kind !== "check") inputs.gpu = num("gpu");
     if (kind === "train") Object.assign(inputs, {name:byId("experiment").value, steps:num("steps"), batch:num("batch"), workers:num("workers"), save:num("save"),
       resume:byId("mode").value === "resume", interval:num("interval"), eval_samples:num("evalSamples")});
-    if (kind === "eval" || kind === "serve") inputs.checkpoint = byId("checkpoint").value;
+    if (["eval", "trajectory", "serve"].includes(kind)) inputs.checkpoint = byId("checkpoint").value;
     if (kind === "eval") inputs.samples = num("samples");
+    if (kind === "trajectory") Object.assign(inputs, {episode:Number(byId("episode").value), stride:num("stride")});
     if (kind === "serve") inputs.confirm_robot_idle = true;
     mutate("/api/start", inputs);
   }
   byId("trainForm").addEventListener("submit", (event) => { event.preventDefault(); launch("train"); });
-  for (const id of ["check", "smoke", "eval", "serve"]) byId(id).onclick = () => launch(id);
+  for (const id of ["check", "smoke", "eval", "trajectory", "serve"]) byId(id).onclick = () => launch(id);
   byId("checkpoint").onchange = buttons;
+  byId("episode").onchange = buttons;
   byId("stop").onclick = () => {
     const msg = state.job.kind === "serve" ? "请先停用工控机策略。确认停止本控制台启动的 SmolVLA 服务？" : "确认停止当前任务？只能从最近一次保存成功的完整断点继续。";
     if (window.confirm(msg)) mutate("/api/stop", {id:state.job.id});
   };
   refresh();
+  loadEpisodes();
   window.setInterval(refresh, 2500);
 </script>
 </body>

@@ -278,19 +278,33 @@ def _train_run(args, run_dir):
             del raw
 
 
-def replay(args):
+def _replay_prediction(item, episode, frame, seed, device, policy):
     import torch
 
-    release = _release(args)
+    obs = {"qpos": item[STATE].numpy(), "prompt": item["task"],
+           "images": {name: item[f"observation.images.{name}"].numpy() for name in CAMERAS}}
+    generator = torch.Generator(device=device).manual_seed(seed + (episode << 32) + frame)
+    noise = torch.randn((1, HORIZON, policy.model.config.max_action_dim), device=device, generator=generator)
+    started = time.monotonic()
+    actions = policy.predict(obs, noise=noise)
+    return actions, (time.monotonic() - started) * 1000
+
+
+def _replay_policy(args, release):
     device = _device(args.device)
     model, meta = load_checkpoint(args.checkpoint, args.store_root, device)
     if (meta["dataset_metadata_sha256"] != release.metadata_sha256 or meta["split_sha256"] != release.split_sha256):
         raise ValueError("Replay split does not match the training checkpoint")
+    return BpxPolicy(model, device), device
+
+
+def replay(args):
+    release = _release(args)
+    policy, device = _replay_policy(args, release)
     episodes = sorted(args.episodes or release.split["validation_episodes"])
     if not set(episodes) <= set(release.split["validation_episodes"]) or len(set(episodes)) != len(episodes):
         raise ValueError("Replay requires distinct episode indices from the validation split")
     dataset = open_dataset(release, episodes)
-    policy = BpxPolicy(model, device)
     rows = []
     indices = dataset.episode_data_index["from"].tolist()
     groups = {"arm_rad": [*range(7), *range(8, 15)], "gripper_bpx_units": [7, 15], "head_rad": [16, 17]}
@@ -303,13 +317,7 @@ def replay(args):
             item = dataset[offset + frame]
             if int(item["episode_index"]) != episode or bool(item["action_is_pad"].any()):
                 raise ValueError(f"Expected a complete held-out action window: episode {episode}, frame {frame}")
-            obs = {"qpos": item[STATE].numpy(), "prompt": item["task"],
-                   "images": {name: item[f"observation.images.{name}"].numpy() for name in CAMERAS}}
-            generator = torch.Generator(device=device).manual_seed(args.seed + (episode << 32) + frame)
-            noise = torch.randn((1, HORIZON, model.config.max_action_dim), device=device, generator=generator)
-            started = time.monotonic()
-            actions = policy.predict(obs, noise=noise)
-            ms = (time.monotonic() - started) * 1000
+            actions, ms = _replay_prediction(item, episode, frame, args.seed, device, policy)
             distance = np.abs(bpx.to_effective_joints(actions) - item[ACTION].numpy())
             row = {"episode": episode, "frame": frame, "task": item["task"], "infer_ms": ms}
             for label, dims in groups.items():
@@ -328,6 +336,37 @@ def replay(args):
         json.dump(payload, stream, indent=2, ensure_ascii=False, allow_nan=False)
     print(json.dumps(summary), flush=True)
     print(f"Replay results: {args.output}", flush=True)
+
+
+def replay_trajectory(args):
+    from smolvla_bpx import trajectory
+
+    release = _release(args)
+    episode = args.episode
+    if episode not in release.split["validation_episodes"]:
+        raise ValueError("Trajectory replay requires an episode from the validation split")
+    if not 1 <= args.stride <= HORIZON:
+        raise ValueError(f"Replay stride must be between 1 and {HORIZON}")
+    if args.output.exists() or args.output.is_symlink():
+        raise FileExistsError(args.output)
+    policy, device = _replay_policy(args, release)
+    dataset = open_dataset(release, [episode])
+    length = release.episodes[episode]["length"]
+    chunks = (length + args.stride - 1) // args.stride
+    print(f"Offline episode {episode}: {length} frames, {chunks} predictions (stride={args.stride})", flush=True)
+
+    def progress(done, total):
+        if done == total or done // args.stride % 10 == 1:
+            print(f"Trajectory replay: {done}/{total} frames", flush=True)
+
+    target, predicted, tasks = trajectory.collect(
+        dataset, episode, length, args.stride,
+        lambda item, frame: _replay_prediction(item, episode, frame, args.seed, device, policy)[0], progress,
+    )
+    trajectory.write(args.output, target, predicted, checkpoint=args.checkpoint.resolve(), episode=episode,
+                     fps=release.info["fps"], stride=args.stride, tasks=tasks, split_sha256=release.split_sha256,
+                     seed=args.seed)
+    print(f"Trajectory plots: {args.output / 'trajectory.png'}", flush=True)
 
 
 def serve(args):
@@ -356,15 +395,16 @@ def main():
     check = commands.add_parser("check", help="Verify local files and the existing validation split")
     fit = commands.add_parser("train", help="Directly fine-tune SmolVLA without a Stage-1 run")
     evaluate = commands.add_parser("eval", help="Offline replay on the validation split; never sends robot commands")
+    trace = commands.add_parser("trajectory", help="Plot recorded vs predicted actions for a held-out episode")
     server = commands.add_parser("serve", help="Serve the existing BPX wire protocol")
     for command in (fit, check):
         command.add_argument("--method", choices=qdfm.METHODS, default="baseline")
     fit.add_argument("--paired-smoke", action="store_true", help="Check reviewed edges and gradients in a 4-step test")
-    for command in (check, fit, evaluate):
+    for command in (check, fit, evaluate, trace):
         command.add_argument("--release", type=Path, default=RELEASE)
         command.add_argument("--dataset-root", type=Path)
         command.add_argument("--split", type=Path)
-    for command in (fit, evaluate, server):
+    for command in (fit, evaluate, trace, server):
         command.add_argument("--device", default="cuda")
     fit.add_argument("--name", required=True)
     fit.add_argument("--steps", type=_positive, default=10000)
@@ -374,26 +414,30 @@ def main():
     fit.add_argument("--eval-every", type=_positive, default=250)
     fit.add_argument("--eval-samples", type=_positive, default=24)
     fit.add_argument("--resume", action="store_true", help="Continue from the latest complete checkpoint of --name")
-    for command in (fit, evaluate):
+    for command in (fit, evaluate, trace):
         command.add_argument("--seed", type=int, default=42)
-    for command in (evaluate, server):
+    for command in (evaluate, trace, server):
         command.add_argument("--checkpoint", type=Path, required=True)
     evaluate.add_argument("--samples-per-episode", type=_positive, default=8)
     evaluate.add_argument("--episodes", nargs="+", type=int)
     evaluate.add_argument("--output", type=Path, required=True)
+    trace.add_argument("--episode", type=int, required=True)
+    trace.add_argument("--stride", type=_positive, default=HORIZON)
+    trace.add_argument("--output", type=Path, required=True, help="New output directory for PNG, CSV and metadata")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=_positive, default=23789)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     args.store_root = args.store_root.expanduser().resolve()
-    if args.command in ("train", "fetch", "eval", "serve") and not args.store_root.is_dir():
+    if args.command != "check" and not args.store_root.is_dir():
         parser.error(f"Checkpoint root is missing; check mounted model disk: {args.store_root}")
     if args.command == "train" and args.workers < 0:
         parser.error("--workers must not be negative")
     if args.command != "fetch":
         os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    actions = {"fetch": fetch_assets, "check": _release, "train": train, "eval": replay, "serve": serve}
+    actions = {"fetch": fetch_assets, "check": _release, "train": train, "eval": replay, "trajectory": replay_trajectory,
+               "serve": serve}
     actions[args.command](args)
 
 
