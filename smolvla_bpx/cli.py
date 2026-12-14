@@ -359,11 +359,11 @@ def replay_trajectory(args):
         if done == total or done // args.stride % 10 == 1:
             print(f"Trajectory replay: {done}/{total} frames", flush=True)
 
-    target, predicted, tasks = trajectory.collect(
+    target, predicted, smoothed, tasks = trajectory.collect(
         dataset, episode, length, args.stride,
         lambda item, frame: _replay_prediction(item, episode, frame, args.seed, device, policy)[0], progress,
     )
-    trajectory.write(args.output, target, predicted, checkpoint=args.checkpoint.resolve(), episode=episode,
+    trajectory.write(args.output, target, predicted, smoothed, checkpoint=args.checkpoint.resolve(), episode=episode,
                      fps=release.info["fps"], stride=args.stride, tasks=tasks, split_sha256=release.split_sha256,
                      seed=args.seed)
     print(f"Trajectory plots: {args.output / 'trajectory.png'}", flush=True)

@@ -13,14 +13,29 @@ from smolvla_bpx.monitoring import _chart
 
 
 ARTIFACTS = ("trajectory.png", "trajectory.csv", "report.json")
+ARM_HEAD_DIMS = tuple(i for i in range(bpx.BPX_EFFECTIVE_DIM) if i not in bpx.BPX_EFFECTIVE_GRIPPER_INDICES)
+BLEND_FRAMES = 5
+EMA_ALPHA = 0.5
+
+
+def _smooth(raw, blended):
+    # Causal filter: no future recording frames enter either the blend or this EMA.
+    # Preserve both raw gripper commands, including sharp close/open transitions.
+    output = raw.copy()
+    joints = blended[:, ARM_HEAD_DIMS].copy()
+    for i in range(1, len(joints)):
+        joints[i] = EMA_ALPHA * joints[i] + (1 - EMA_ALPHA) * joints[i - 1]
+    output[:, ARM_HEAD_DIMS] = joints
+    return output
 
 
 def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None):
-    """Replan on recorded observations, then take each chunk's first stride actions."""
+    """Return demonstrated, raw and post-processed actions on the same frame grid."""
     if length < 1 or not 1 <= stride <= HORIZON:
         raise ValueError("Expected a non-empty episode and a replay stride within the action horizon")
     expected_shape = (HORIZON, bpx.BPX_EFFECTIVE_DIM)
-    targets, predictions, tasks = [], [], []
+    targets, predictions, blended, tasks = [], [], [], []
+    previous = None
     for frame in range(0, length, stride):
         item = dataset[frame]  # single episode; its compact offset is zero
         if int(item["episode_index"]) != episode or int(item["frame_index"]) != frame:
@@ -32,16 +47,38 @@ def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None)
         actual = np.asarray(item[ACTION])
         predicted = bpx.to_effective_joints(predict(item, frame))
         if (actual.shape != expected_shape or predicted.shape != expected_shape
-                or not np.isfinite(actual[:take]).all() or not np.isfinite(predicted[:take]).all()):
+                or not np.isfinite(actual[:take]).all() or not np.isfinite(predicted[:valid]).all()):
             raise ValueError(f"Invalid absolute action window at episode {episode}, frame {frame}")
         targets.append(actual[:take])
         predictions.append(predicted[:take])
+        segment = predicted[:take].copy()
+        if previous is not None:
+            # The old chunk's unused tail and the new prefix predict the same frames.
+            count = min(BLEND_FRAMES, take, HORIZON - stride)
+            if count:
+                weight = (np.arange(1, count + 1) / (count + 1))[:, None]
+                old = previous[stride:stride + count, ARM_HEAD_DIMS]
+                segment[:count, ARM_HEAD_DIMS] = (1 - weight) * old + weight * segment[:count, ARM_HEAD_DIMS]
+        blended.append(segment)
+        previous = predicted
         tasks.append(item["task"])
         on_chunk(frame + take, length)
-    return np.concatenate(targets), np.concatenate(predictions), list(dict.fromkeys(tasks))
+    raw = np.concatenate(predictions)
+    return np.concatenate(targets), raw, _smooth(raw, np.concatenate(blended)), list(dict.fromkeys(tasks))
 
 
-def write(output, target, predicted, *, checkpoint, episode, fps, stride, tasks, split_sha256, seed):
+def _per_joint(values):
+    return dict(zip(bpx.BPX_EFFECTIVE_JOINT_NAMES, values.tolist(), strict=True))
+
+
+def _roughness(values):
+    if len(values) < 3:
+        return None
+    diff = np.diff(values.astype(np.float64), n=2, axis=0)
+    return _per_joint(np.sqrt(np.mean(np.square(diff), axis=0)))
+
+
+def write(output, target, predicted, smoothed, *, checkpoint, episode, fps, stride, tasks, split_sha256, seed):
     from PIL import Image, ImageDraw
 
     output = Path(output)
@@ -57,26 +94,35 @@ def write(output, target, predicted, *, checkpoint, episode, fps, stride, tasks,
         draw = ImageDraw.Draw(image)
         draw.text((12, 11), f"Episode {episode} | checkpoint {Path(checkpoint).name} | {len(frames)} frames @ {fps} Hz",
                   fill="#173a42")
-        draw.text((12, 30), f"X: episode frame | gray lines: new prediction every {stride} frames",
+        draw.text((12, 30), f"X: episode frame | vertical guides every {stride} frames (stride 1: hidden) | grippers not filtered",
                   fill="#375461")
         boundaries = range(stride, len(frames), stride) if stride > 1 else ()
         for dim, name in enumerate(names):
-            unit = "BPX units" if dim in bpx.BPX_EFFECTIVE_GRIPPER_INDICES else "rad"
+            kept = dim in bpx.BPX_EFFECTIVE_GRIPPER_INDICES
+            unit = "BPX units" if kept else "rad"
+            curves = [(frames, predicted[:, dim].tolist(), "#ce8d6e", "Raw prediction")]
+            if not kept:
+                curves.append((frames, smoothed[:, dim].tolist(), "#177459", "Smoothed"))
+            curves.append((frames, target[:, dim].tolist(), "#1361a2", "Recorded action"))
             _chart(draw, (dim % 3 * 440, 54 + dim // 3 * 190, 440, 190),
-                   [(frames, target[:, dim].tolist(), "#1361a2", "Recorded action"),
-                    (frames, predicted[:, dim].tolist(), "#be4a14", "Prediction")],
-                   f"{name} ({unit})", boundaries=boundaries)
+                   curves, f"{name} ({unit})", boundaries=boundaries)
         image.save(staged / ARTIFACTS[0])
         with (staged / ARTIFACTS[1]).open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["frame", "time_sec", "observation_frame",
-                             *(f"recorded_{name}" for name in names), *(f"predicted_{name}" for name in names)])
-            writer.writerows([frame, frame / fps, frame // stride * stride, *actual, *pred]
-                             for frame, actual, pred in zip(frames, target, predicted, strict=True))
-        metadata = {"version": 1, "checkpoint": str(checkpoint), "episode": episode, "tasks": tasks,
+                             *(f"recorded_{name}" for name in names), *(f"predicted_{name}" for name in names),
+                             *(f"smoothed_{name}" for name in names)])
+            writer.writerows([frame, frame / fps, frame // stride * stride, *actual, *pred, *filtered]
+                             for frame, actual, pred, filtered in zip(frames, target, predicted, smoothed, strict=True))
+        metadata = {"version": 2, "checkpoint": str(checkpoint), "episode": episode, "tasks": tasks,
                     "frames": len(frames), "fps": fps, "stride": stride, "seed": seed,
                     "split_sha256": split_sha256, "action_representation": "bpx_absolute18",
-                    "mae_by_joint": dict(zip(names, np.abs(predicted - target).mean(axis=0).tolist(), strict=True))}
+                    "smoothing": {"only": "arms_and_head", "max_overlap_blend_frames": BLEND_FRAMES,
+                                  "ema_alpha": EMA_ALPHA},
+                    "mae_by_joint": _per_joint(np.abs(predicted - target).mean(axis=0)),
+                    "smoothed_mae_by_joint": _per_joint(np.abs(smoothed - target).mean(axis=0)),
+                    "second_difference_rms_per_frame_squared": {
+                        "raw": _roughness(predicted), "smoothed": _roughness(smoothed)}}
         (staged / ARTIFACTS[2]).write_text(json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                                            encoding="utf-8")
         staged.rename(output)

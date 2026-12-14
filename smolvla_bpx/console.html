@@ -130,13 +130,14 @@
       <p class="hint" id="episodeNotice" role="status"></p>
       <div class="buttons"><button id="trajectory" type="button" disabled>绘制动作轨迹</button></div>
       <div id="traceResult" hidden>
-        <p class="hint">最近完成的回放：蓝线＝示教动作指令，橙线＝模型预测；横轴＝原 episode 帧号。示教指令不是电机实测反馈。</p>
+        <p class="hint">最近完成的回放：蓝线＝示教指令，橙线＝原始预测，绿线＝平滑后预测。双夹爪保留原始开合指令，未平滑。</p>
+        <p class="hint">横轴是原 episode 帧号，灰色竖线是重预测位置。平滑仅用于离线对照，不改变模型、真机输出或原始回放评分。</p>
         <p class="hint"><code id="tracePath"></code></p>
         <div class="buttons">
           <a id="traceImageLink" target="_blank" rel="noopener">查看原尺寸 PNG</a>
           <a id="traceCsv" download="trajectory.csv">下载逐帧 CSV</a>
         </div>
-        <img id="traceImage" alt="18 维示教动作与预测动作的逐帧折线图">
+        <img id="traceImage" alt="18 维示教动作、原始预测与平滑预测的逐帧折线图">
       </div>
     </div>
   </section>
