@@ -359,11 +359,11 @@ def replay_trajectory(args):
         if done == total or done // args.stride % 10 == 1:
             print(f"Trajectory replay: {done}/{total} frames", flush=True)
 
-    target, predicted, smoothed, curvature, tasks = trajectory.collect(
+    target, predicted, curvature, tasks = trajectory.collect(
         dataset, episode, length, args.stride,
         lambda item, frame: _replay_prediction(item, episode, frame, args.seed, device, policy)[0], progress,
     )
-    trajectory.write(args.output, target, predicted, smoothed, curvature,
+    trajectory.write(args.output, target, predicted, curvature,
                      checkpoint=args.checkpoint.resolve(), episode=episode,
                      fps=release.info["fps"], stride=args.stride, tasks=tasks, split_sha256=release.split_sha256,
                      seed=args.seed)
@@ -384,6 +384,8 @@ def serve(args):
         policy = SmoothedBpxPolicy(policy, metadata)
         metadata = policy.metadata
         print(f"BPX action smoothing enabled: {metadata['bpx_action_smoothing']}", flush=True)
+    else:
+        print("BPX action smoothing disabled: sending raw predictions", flush=True)
     WebsocketPolicyServer(policy, host=args.host, port=args.port, metadata=metadata).serve_forever()
 
 
@@ -433,7 +435,8 @@ def main():
     trace.add_argument("--output", type=Path, required=True, help="New output directory for PNG, CSV and metadata")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=_positive, default=23789)
-    server.add_argument("--bpx-smooth-actions", action="store_true", help="Opt-in arm/head trajectory smoothing")
+    server.add_argument("--bpx-smooth-actions", action=argparse.BooleanOptionalAction, default=True,
+                        help="Arm/head trajectory smoothing (on by default; disable for raw output)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")

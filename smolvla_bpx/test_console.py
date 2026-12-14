@@ -75,10 +75,13 @@ def test_checkpoint_allowlist_overwrite_and_robot_confirmation(tmp_path, monkeyp
     assert "--output" in args and report.parent == path.parent
     _, _, args, _ = controller._launch_options({"kind": "serve", "checkpoint": key, "confirm_robot_idle": True})
     assert args[-4:] == ["--host", "0.0.0.0", "--port", str(console.POLICY_PORT)]
-    assert "--bpx-smooth-actions" not in args
+    assert args.count("--bpx-smooth-actions") == 1
     _, _, args, _ = controller._launch_options({"kind": "serve", "checkpoint": key, "confirm_robot_idle": True,
                                               "bpx_smooth_actions": True})
     assert args.count("--bpx-smooth-actions") == 1
+    _, _, args, _ = controller._launch_options({"kind": "serve", "checkpoint": key, "confirm_robot_idle": True,
+                                              "bpx_smooth_actions": False})
+    assert "--no-bpx-smooth-actions" in args and "--bpx-smooth-actions" not in args
 
 
 def test_stop_targets_only_the_controller_job(tmp_path):

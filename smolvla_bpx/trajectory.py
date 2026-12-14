@@ -14,20 +14,6 @@ from smolvla_bpx.monitoring import _chart
 
 
 ARTIFACTS = ("trajectory.png", "trajectory.csv", "report.json")
-ARM_HEAD_DIMS = tuple(i for i in range(bpx.BPX_EFFECTIVE_DIM) if i not in bpx.BPX_EFFECTIVE_GRIPPER_INDICES)
-BLEND_FRAMES = 5
-EMA_ALPHA = 0.5
-
-
-def _smooth(raw, blended):
-    # Causal filter: no future recording frames enter either the blend or this EMA.
-    # Preserve both raw gripper commands, including sharp close/open transitions.
-    output = raw.copy()
-    joints = blended[:, ARM_HEAD_DIMS].copy()
-    for i in range(1, len(joints)):
-        joints[i] = EMA_ALPHA * joints[i] + (1 - EMA_ALPHA) * joints[i - 1]
-    output[:, ARM_HEAD_DIMS] = joints
-    return output
 
 
 def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None):
@@ -35,8 +21,7 @@ def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None)
     if length < 1 or not 1 <= stride <= HORIZON:
         raise ValueError("Expected a non-empty episode and a replay stride within the action horizon")
     expected_shape = (HORIZON, bpx.BPX_EFFECTIVE_DIM)
-    targets, predictions, blended, wire_smoothed, tasks = [], [], [], [], []
-    previous = None
+    targets, predictions, wire_smoothed, tasks = [], [], [], []
     for frame in range(0, length, stride):
         item = dataset[frame]  # single episode; its compact offset is zero
         if int(item["episode_index"]) != episode or int(item["frame_index"]) != frame:
@@ -56,20 +41,9 @@ def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None)
         # Filter the full model chunk, exactly as serving does, then select the
         # executed slice; no RTC or simulated controller/network delay here.
         wire_smoothed.append(bpx.to_effective_joints(smooth_chunk(wire))[:take])
-        segment = predicted[:take].copy()
-        if previous is not None:
-            # The old chunk's unused tail and the new prefix predict the same frames.
-            count = min(BLEND_FRAMES, take, HORIZON - stride)
-            if count:
-                weight = (np.arange(1, count + 1) / (count + 1))[:, None]
-                old = previous[stride:stride + count, ARM_HEAD_DIMS]
-                segment[:count, ARM_HEAD_DIMS] = (1 - weight) * old + weight * segment[:count, ARM_HEAD_DIMS]
-        blended.append(segment)
-        previous = predicted
         tasks.append(item["task"])
         on_chunk(frame + take, length)
-    raw = np.concatenate(predictions)
-    return (np.concatenate(targets), raw, _smooth(raw, np.concatenate(blended)),
+    return (np.concatenate(targets), np.concatenate(predictions),
             np.concatenate(wire_smoothed), list(dict.fromkeys(tasks)))
 
 
@@ -84,7 +58,7 @@ def _roughness(values):
     return _per_joint(np.sqrt(np.mean(np.square(diff), axis=0)))
 
 
-def write(output, target, predicted, smoothed, curvature, *, checkpoint, episode, fps, stride, tasks, split_sha256, seed):
+def write(output, target, predicted, curvature, *, checkpoint, episode, fps, stride, tasks, split_sha256, seed):
     from PIL import Image, ImageDraw
 
     output = Path(output)
@@ -108,32 +82,28 @@ def write(output, target, predicted, smoothed, curvature, *, checkpoint, episode
             unit = "BPX units" if kept else "rad"
             curves = [(frames, predicted[:, dim].tolist(), "#cf9176", "Raw")]
             if not kept:
-                curves.append((frames, smoothed[:, dim].tolist(), "#8261a5", "Old EMA"))
                 curves.append((frames, curvature[:, dim].tolist(), "#177459", "Curvature"))
             curves.append((frames, target[:, dim].tolist(), "#1361a2", "Recorded"))
             _chart(draw, (dim % 3 * 440, 54 + dim // 3 * 190, 440, 190),
-                   curves, f"{name} ({unit})", boundaries=boundaries, legend_spacing=80)
+                   curves, f"{name} ({unit})", boundaries=boundaries)
         image.save(staged / ARTIFACTS[0])
         with (staged / ARTIFACTS[1]).open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["frame", "time_sec", "observation_frame",
                              *(f"recorded_{name}" for name in names), *(f"predicted_{name}" for name in names),
-                             *(f"smoothed_{name}" for name in names), *(f"curvature_{name}" for name in names)])
-            writer.writerows([frame, frame / fps, frame // stride * stride, *actual, *pred, *ema, *filtered]
-                             for frame, actual, pred, ema, filtered
-                             in zip(frames, target, predicted, smoothed, curvature, strict=True))
-        metadata = {"version": 3, "checkpoint": str(checkpoint), "episode": episode, "tasks": tasks,
+                             *(f"curvature_{name}" for name in names)])
+            writer.writerows([frame, frame / fps, frame // stride * stride, *actual, *pred, *filtered]
+                             for frame, actual, pred, filtered
+                             in zip(frames, target, predicted, curvature, strict=True))
+        metadata = {"version": 4, "checkpoint": str(checkpoint), "episode": episode, "tasks": tasks,
                     "frames": len(frames), "fps": fps, "stride": stride, "seed": seed,
                     "split_sha256": split_sha256, "action_representation": "bpx_absolute18",
-                    "smoothing": {"only": "arms_and_head", "max_overlap_blend_frames": BLEND_FRAMES,
-                                  "ema_alpha": EMA_ALPHA},
                     "curvature_profile": {"name": PROFILE, "lambda": CURVATURE_WEIGHT, "envelope_radius": ENVELOPE_RADIUS,
                                           "controller_simulated": False},
                     "mae_by_joint": _per_joint(np.abs(predicted - target).mean(axis=0)),
-                    "smoothed_mae_by_joint": _per_joint(np.abs(smoothed - target).mean(axis=0)),
                     "curvature_mae_by_joint": _per_joint(np.abs(curvature - target).mean(axis=0)),
                     "second_difference_rms_per_frame_squared": {
-                        "raw": _roughness(predicted), "smoothed": _roughness(smoothed),
+                        "raw": _roughness(predicted),
                         "curvature": _roughness(curvature)}}
         (staged / ARTIFACTS[2]).write_text(json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                                            encoding="utf-8")

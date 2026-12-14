@@ -116,7 +116,7 @@
     </div>
     <p>「回放验证集」给每条验证轨迹抽样、计算动作误差并保存 JSON。离线回放不连接机器人。</p>
     <p>兼容推理用 <code>23789</code>，和 π₀.₅ 不能同时占用；切换前先停用工控机策略。</p>
-    <label style="display:flex; align-items:center"><input id="serveSmooth" type="checkbox" style="width:auto"> 兼容推理启用双臂／头部曲率平滑（默认关闭）</label>
+    <label style="display:flex; align-items:center"><input id="serveSmooth" type="checkbox" style="width:auto" checked> 兼容推理启用双臂／头部曲率平滑（默认开启）</label>
     <div class="buttons">
       <button id="eval" disabled>回放验证集</button>
       <button id="serve" class="primary" disabled>启动兼容推理</button>
@@ -131,7 +131,7 @@
       <p class="hint" id="episodeNotice" role="status"></p>
       <div class="buttons"><button id="trajectory" type="button" disabled>绘制动作轨迹</button></div>
       <div id="traceResult" hidden>
-        <p class="hint">最近完成的回放：蓝线＝示教，橙线＝原始预测，紫线＝旧 EMA，绿线＝新曲率平滑。夹爪不滤波。</p>
+        <p class="hint">最近完成的回放：蓝线＝示教，橙线＝原始预测，绿线＝曲率平滑。夹爪不滤波。</p>
         <p class="hint">绿线与可选推理滤波用同一算法；回放未模拟工控机的网络延迟和换块。原始评分保持不变。</p>
         <p class="hint"><code id="tracePath"></code></p>
         <div class="buttons">

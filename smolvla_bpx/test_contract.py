@@ -14,9 +14,11 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 from openpi.policies import bpx_constants as bpx
+from openpi.policies.bpx_action_smoothing import PROFILE, smooth_chunk
 from openpi.serving.websocket_policy_server import WebsocketPolicyServer
 from openpi.training.validation_split import inventory
 from openpi_client import msgpack_numpy
+from smolvla_bpx import cli
 from smolvla_bpx.cli import _batch
 from smolvla_bpx.dataset import ACTION, CAMERAS, HORIZON, STATE, inspect_release, normalization, open_dataset
 from smolvla_bpx.policy import decode_observation, encode_actions, load_policy_config
@@ -182,6 +184,38 @@ def test_websocket_matches_existing_handshake_and_compression():
                 assert response["server_timing"]["infer_ms"] >= 0
 
     asyncio.run(asyncio.wait_for(query(), timeout=5))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_serve_cli_sends_smoothed_wire_actions_by_default(tmp_path, monkeypatch, enabled):
+    source = np.zeros((HORIZON, bpx.BPX_EFFECTIVE_DIM), dtype=np.float32)
+    source[7, 0] = .03
+    source[8:, 7] = .08
+    raw = encode_actions(source)
+    args = ["smolvla_bpx", "--store-root", str(tmp_path), "serve", "--checkpoint", str(tmp_path), "--device", "cpu"]
+    if not enabled:
+        args.append("--no-bpx-smooth-actions")
+    monkeypatch.setattr(sys, "argv", args)
+    for name in ("HF_HUB_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setattr(cli, "_device", lambda _: "cpu")
+    monkeypatch.setattr(cli, "load_checkpoint", lambda *_: (None, {}))
+    monkeypatch.setattr(cli, "BpxPolicy", lambda *_: SimpleNamespace(infer=lambda obs: {"actions": raw}))
+
+    async def query(server):
+        async with serve(server._handler, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
+                metadata = msgpack_numpy.unpackb(await ws.recv())
+                assert metadata.get("bpx_action_smoothing") == (PROFILE if enabled else None)
+                await ws.send(msgpack_numpy.packb(_obs()))
+                actions = msgpack_numpy.unpackb(await ws.recv())["actions"]
+                np.testing.assert_array_equal(actions, smooth_chunk(raw) if enabled else raw)
+                np.testing.assert_array_equal(actions[:, [10, 11, 19, 20]], raw[:, [10, 11, 19, 20]])
+                assert (actions[7, 3] < raw[7, 3]) == enabled
+
+    monkeypatch.setattr(WebsocketPolicyServer, "serve_forever", lambda self: asyncio.run(asyncio.wait_for(query(self), 5)))
+    cli.main()
 
 
 def test_current_ros1_client_can_read_the_same_action_chunk(monkeypatch):

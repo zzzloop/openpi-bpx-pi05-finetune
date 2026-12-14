@@ -33,33 +33,17 @@ def test_replay_aligns_effective_actions_and_discards_padding(stride):
         pred = item[ACTION] + (1 + frame / 100)
         return bpx.expand_bpx_actions(pred)
 
-    actual, pred, smoothed, curvature, tasks = trajectory.collect(make_items(), 228, 65, stride, infer)
+    actual, pred, curvature, tasks = trajectory.collect(make_items(), 228, 65, stride, infer)
     assert observed == list(range(0, 65, stride))
     assert actual.shape == pred.shape == (65, 18)
     assert tasks == ["Pick up the blue bottle."]
     np.testing.assert_allclose(actual[:, 7], np.arange(65) + .7)
     np.testing.assert_allclose(pred[:, 15], np.arange(65) + 2.5 + (np.arange(65) // stride * stride / 100))
-    np.testing.assert_array_equal(smoothed[:, [7, 15]], pred[:, [7, 15]])
     np.testing.assert_array_equal(curvature[:, [7, 15]], pred[:, [7, 15]])
     np.testing.assert_allclose(curvature[:stride], smooth_chunk(make_items()[0][ACTION] + 1)[:stride], atol=1e-10)
 
 
-def test_overlap_softens_the_seam_without_reading_later_observations():
-    items = make_items(length=36)
-
-    def infer(item, frame):
-        assert item["frame_index"] == frame
-        return np.full((HORIZON, 18), 0. if frame == 0 else .08 if frame == 15 else .4)
-
-    _, raw, smoothed, _, _ = trajectory.collect(items, 228, 36, 15, infer)
-    assert raw[15, 0] == .08
-    assert smoothed[15, 0] == pytest.approx(.08 / 6 * .5)
-    assert smoothed[29, 0] == pytest.approx(.08, abs=.001)
-    np.testing.assert_array_equal(smoothed[:15, 0], raw[:15, 0])
-    np.testing.assert_array_equal(smoothed[:, [7, 15]], raw[:, [7, 15]])
-
-
-def test_without_overlap_ema_reduces_within_chunk_jitter_and_keeps_gripper_edges():
+def test_curvature_reduces_within_chunk_jitter_and_keeps_gripper_edges():
     items = make_items(length=61)
 
     def infer(_, frame):
@@ -69,11 +53,9 @@ def test_without_overlap_ema_reduces_within_chunk_jitter_and_keeps_gripper_edges
         predicted[:, 15] = -predicted[:, 7]
         return predicted
 
-    _, raw, smoothed, curvature, _ = trajectory.collect(items, 228, 61, 30, infer)
-    assert smoothed[1, 0] == 0  # EMA only, no overlap for stride == HORIZON
-    assert trajectory._roughness(smoothed)["ArmL02_Joint"] < trajectory._roughness(raw)["ArmL02_Joint"]
-    assert trajectory._roughness(curvature)["ArmL02_Joint"] < trajectory._roughness(smoothed)["ArmL02_Joint"]
-    np.testing.assert_array_equal(smoothed[:, [7, 15]], raw[:, [7, 15]])
+    _, raw, curvature, _ = trajectory.collect(items, 228, 61, 30, infer)
+    assert trajectory._roughness(curvature)["ArmL02_Joint"] < trajectory._roughness(raw)["ArmL02_Joint"]
+    np.testing.assert_array_equal(curvature[:, [7, 15]], raw[:, [7, 15]])
 
 
 def test_misaligned_windows_fail_explicitly():
@@ -106,14 +88,13 @@ def test_cli_publishes_plot_csv_and_metadata_without_loading_robot_or_gpu(tmp_pa
         rows = list(csv.DictReader(stream))
     assert len(rows) == 65 and rows[-1]["frame"] == "64" and rows[-1]["observation_frame"] == "60"
     assert float(rows[-1]["predicted_LeftGripper_1DoF"]) == pytest.approx(65.2)
-    assert rows[-1]["smoothed_LeftGripper_1DoF"] == rows[-1]["predicted_LeftGripper_1DoF"]
     assert rows[-1]["curvature_LeftGripper_1DoF"] == rows[-1]["predicted_LeftGripper_1DoF"]
-    assert float(rows[-1]["smoothed_ArmL02_Joint"]) < float(rows[-1]["predicted_ArmL02_Joint"])
+    assert not any(key.startswith("smoothed_") for key in rows[-1])
     info = json.loads((args.output / "report.json").read_text(encoding="utf-8"))
     assert info["episode"] == 228 and info["frames"] == 65 and info["split_sha256"] == "split-test"
     assert info["mae_by_joint"]["LeftGripper_1DoF"] == pytest.approx(.5)
-    assert info["smoothed_mae_by_joint"]["LeftGripper_1DoF"] == pytest.approx(.5)
-    assert info["smoothing"]["ema_alpha"] == .5
+    assert info["curvature_mae_by_joint"]["LeftGripper_1DoF"] == pytest.approx(.5)
+    assert set(info["second_difference_rms_per_frame_squared"]) == {"raw", "curvature"}
     assert not info["curvature_profile"]["controller_simulated"]
     with pytest.raises(FileExistsError):
         cli.replay_trajectory(args)
