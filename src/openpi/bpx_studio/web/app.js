@@ -606,11 +606,16 @@ $("validationManifest").addEventListener("change", () => {
     ? "已选择独立验证。先用该清单重新归一化，再启动新实验；旧的全量训练不能补称独立验证。"
     : "未启用独立验证；仅显示训练 loss。";
 });
-const startPolicyServe = (zeroState = false) => start("/api/jobs/serve", {
-  openpi_root: value("openpiRoot"), config_name: value("serveConfig"), checkpoint_dir: value("serveCheckpoint"),
-  cuda_devices: value("serveCudaDevices"), memory_fraction: num("serveMemoryFraction"),
-  ...(zeroState ? {bpx_zero_state: true} : {}),
-});
+const startPolicyServe = (zeroState = false) => {
+  const smooth = $("serveSmoothActions").checked;
+  if (smooth && !confirm("曲率平滑会改变手臂和头部的目标。请先停用工控机策略，先用 dry-run 验证。确认启用？")) return;
+  return start("/api/jobs/serve", {
+    openpi_root: value("openpiRoot"), config_name: value("serveConfig"), checkpoint_dir: value("serveCheckpoint"),
+    cuda_devices: value("serveCudaDevices"), memory_fraction: num("serveMemoryFraction"),
+    ...(zeroState ? {bpx_zero_state: true} : {}),
+    ...(smooth ? {bpx_smooth_actions: true} : {}),
+  });
+};
 $("startServe").onclick = () => startPolicyServe();
 $("startZeroStateServe").onclick = () => {
   if (confirm("仅将模型看到的关节状态置零，预测动作可能与正常模式不同。请确认机器人策略已停用，建议先用 dry-run 对照。启动置零推理服务？")) {

@@ -28,6 +28,8 @@ input,select { border-color:#d5ded7; background:#fcfdfb; border-radius:7px; padd
 input:focus,select:focus { outline:3px solid #16745e19; border-color:var(--blue); }
 label { color:#526359; font-size:12px; font-weight:600; }
 label small { color:#7a857d; font-weight:400; }
+label.check { flex-direction:row; align-items:center; margin-top:12px; }
+label.check input[type=checkbox] { width:auto; accent-color:#16745e; }
 button { border-color:#d5ded7; border-radius:7px; font-size:12px; padding:9px 14px; }
 button:hover { transform:none; background:#f0f5ef; box-shadow:none; }
 button:focus-visible,summary:focus-visible { outline:3px solid #16745e55; outline-offset:3px; }

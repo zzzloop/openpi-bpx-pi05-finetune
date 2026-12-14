@@ -441,6 +441,7 @@ def build_policy_serve(values: Mapping[str, object]) -> CommandSpec:
             "scripts/serve_policy.py",
             "--port=23789",
             *(("--bpx-zero-state",) if values.get("bpx_zero_state", False) else ()),
+            *(("--bpx-smooth-actions",) if values.get("bpx_smooth_actions") is True else ()),
             "policy:checkpoint",
             f"--policy.config={config}",
             f"--policy.dir={checkpoint}",

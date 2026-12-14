@@ -359,11 +359,12 @@ def replay_trajectory(args):
         if done == total or done // args.stride % 10 == 1:
             print(f"Trajectory replay: {done}/{total} frames", flush=True)
 
-    target, predicted, smoothed, tasks = trajectory.collect(
+    target, predicted, smoothed, curvature, tasks = trajectory.collect(
         dataset, episode, length, args.stride,
         lambda item, frame: _replay_prediction(item, episode, frame, args.seed, device, policy)[0], progress,
     )
-    trajectory.write(args.output, target, predicted, smoothed, checkpoint=args.checkpoint.resolve(), episode=episode,
+    trajectory.write(args.output, target, predicted, smoothed, curvature,
+                     checkpoint=args.checkpoint.resolve(), episode=episode,
                      fps=release.info["fps"], stride=args.stride, tasks=tasks, split_sha256=release.split_sha256,
                      seed=args.seed)
     print(f"Trajectory plots: {args.output / 'trajectory.png'}", flush=True)
@@ -377,6 +378,12 @@ def serve(args):
     policy = BpxPolicy(model, device)
     metadata = {"policy": "smolvla_bpx", "raw_action_dim": bpx.BPX_RAW_DIM,
                 "effective_action_dim": bpx.BPX_EFFECTIVE_DIM, "action_horizon": HORIZON, "fps": bpx.BPX_FPS}
+    if args.bpx_smooth_actions:
+        from openpi.policies.bpx_action_smoothing import SmoothedBpxPolicy
+
+        policy = SmoothedBpxPolicy(policy, metadata)
+        metadata = policy.metadata
+        print(f"BPX action smoothing enabled: {metadata['bpx_action_smoothing']}", flush=True)
     WebsocketPolicyServer(policy, host=args.host, port=args.port, metadata=metadata).serve_forever()
 
 
@@ -426,6 +433,7 @@ def main():
     trace.add_argument("--output", type=Path, required=True, help="New output directory for PNG, CSV and metadata")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=_positive, default=23789)
+    server.add_argument("--bpx-smooth-actions", action="store_true", help="Opt-in arm/head trajectory smoothing")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")

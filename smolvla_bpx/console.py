@@ -233,6 +233,8 @@ class Controller:
                         probe.bind(("0.0.0.0", POLICY_PORT))
                     except OSError as exc:
                         raise ValueError("23789 不可用；先从原控制台停止占用端口的推理服务") from exc
+                if data.get("bpx_smooth_actions") is True:
+                    argv.append("--bpx-smooth-actions")
                 argv += ["--host", "0.0.0.0", "--port", str(POLICY_PORT)]
         return kind, gpu, argv, artifact
 

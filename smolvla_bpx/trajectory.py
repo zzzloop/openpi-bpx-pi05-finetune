@@ -8,6 +8,7 @@ import tempfile
 import numpy as np
 
 from openpi.policies import bpx_constants as bpx
+from openpi.policies.bpx_action_smoothing import CURVATURE_WEIGHT, ENVELOPE_RADIUS, PROFILE, smooth_chunk
 from smolvla_bpx.dataset import ACTION, HORIZON
 from smolvla_bpx.monitoring import _chart
 
@@ -34,7 +35,7 @@ def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None)
     if length < 1 or not 1 <= stride <= HORIZON:
         raise ValueError("Expected a non-empty episode and a replay stride within the action horizon")
     expected_shape = (HORIZON, bpx.BPX_EFFECTIVE_DIM)
-    targets, predictions, blended, tasks = [], [], [], []
+    targets, predictions, blended, wire_smoothed, tasks = [], [], [], [], []
     previous = None
     for frame in range(0, length, stride):
         item = dataset[frame]  # single episode; its compact offset is zero
@@ -45,12 +46,16 @@ def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None)
             raise ValueError(f"Unexpected replay padding at episode {episode}, frame {frame}")
         take = min(stride, valid)
         actual = np.asarray(item[ACTION])
-        predicted = bpx.to_effective_joints(predict(item, frame))
+        wire = np.asarray(predict(item, frame))
+        predicted = bpx.to_effective_joints(wire)
         if (actual.shape != expected_shape or predicted.shape != expected_shape
                 or not np.isfinite(actual[:take]).all() or not np.isfinite(predicted[:valid]).all()):
             raise ValueError(f"Invalid absolute action window at episode {episode}, frame {frame}")
         targets.append(actual[:take])
         predictions.append(predicted[:take])
+        # Filter the full model chunk, exactly as serving does, then select the
+        # executed slice; no RTC or simulated controller/network delay here.
+        wire_smoothed.append(bpx.to_effective_joints(smooth_chunk(wire))[:take])
         segment = predicted[:take].copy()
         if previous is not None:
             # The old chunk's unused tail and the new prefix predict the same frames.
@@ -64,7 +69,8 @@ def collect(dataset, episode, length, stride, predict, on_chunk=lambda *_: None)
         tasks.append(item["task"])
         on_chunk(frame + take, length)
     raw = np.concatenate(predictions)
-    return np.concatenate(targets), raw, _smooth(raw, np.concatenate(blended)), list(dict.fromkeys(tasks))
+    return (np.concatenate(targets), raw, _smooth(raw, np.concatenate(blended)),
+            np.concatenate(wire_smoothed), list(dict.fromkeys(tasks)))
 
 
 def _per_joint(values):
@@ -78,7 +84,7 @@ def _roughness(values):
     return _per_joint(np.sqrt(np.mean(np.square(diff), axis=0)))
 
 
-def write(output, target, predicted, smoothed, *, checkpoint, episode, fps, stride, tasks, split_sha256, seed):
+def write(output, target, predicted, smoothed, curvature, *, checkpoint, episode, fps, stride, tasks, split_sha256, seed):
     from PIL import Image, ImageDraw
 
     output = Path(output)
@@ -94,35 +100,41 @@ def write(output, target, predicted, smoothed, *, checkpoint, episode, fps, stri
         draw = ImageDraw.Draw(image)
         draw.text((12, 11), f"Episode {episode} | checkpoint {Path(checkpoint).name} | {len(frames)} frames @ {fps} Hz",
                   fill="#173a42")
-        draw.text((12, 30), f"X: episode frame | vertical guides every {stride} frames (stride 1: hidden) | grippers not filtered",
+        draw.text((12, 30), f"X: episode frame | replan every {stride} frames | grippers not filtered | no network/bridge simulation",
                   fill="#375461")
         boundaries = range(stride, len(frames), stride) if stride > 1 else ()
         for dim, name in enumerate(names):
             kept = dim in bpx.BPX_EFFECTIVE_GRIPPER_INDICES
             unit = "BPX units" if kept else "rad"
-            curves = [(frames, predicted[:, dim].tolist(), "#ce8d6e", "Raw prediction")]
+            curves = [(frames, predicted[:, dim].tolist(), "#cf9176", "Raw")]
             if not kept:
-                curves.append((frames, smoothed[:, dim].tolist(), "#177459", "Smoothed"))
-            curves.append((frames, target[:, dim].tolist(), "#1361a2", "Recorded action"))
+                curves.append((frames, smoothed[:, dim].tolist(), "#8261a5", "Old EMA"))
+                curves.append((frames, curvature[:, dim].tolist(), "#177459", "Curvature"))
+            curves.append((frames, target[:, dim].tolist(), "#1361a2", "Recorded"))
             _chart(draw, (dim % 3 * 440, 54 + dim // 3 * 190, 440, 190),
-                   curves, f"{name} ({unit})", boundaries=boundaries)
+                   curves, f"{name} ({unit})", boundaries=boundaries, legend_spacing=80)
         image.save(staged / ARTIFACTS[0])
         with (staged / ARTIFACTS[1]).open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["frame", "time_sec", "observation_frame",
                              *(f"recorded_{name}" for name in names), *(f"predicted_{name}" for name in names),
-                             *(f"smoothed_{name}" for name in names)])
-            writer.writerows([frame, frame / fps, frame // stride * stride, *actual, *pred, *filtered]
-                             for frame, actual, pred, filtered in zip(frames, target, predicted, smoothed, strict=True))
-        metadata = {"version": 2, "checkpoint": str(checkpoint), "episode": episode, "tasks": tasks,
+                             *(f"smoothed_{name}" for name in names), *(f"curvature_{name}" for name in names)])
+            writer.writerows([frame, frame / fps, frame // stride * stride, *actual, *pred, *ema, *filtered]
+                             for frame, actual, pred, ema, filtered
+                             in zip(frames, target, predicted, smoothed, curvature, strict=True))
+        metadata = {"version": 3, "checkpoint": str(checkpoint), "episode": episode, "tasks": tasks,
                     "frames": len(frames), "fps": fps, "stride": stride, "seed": seed,
                     "split_sha256": split_sha256, "action_representation": "bpx_absolute18",
                     "smoothing": {"only": "arms_and_head", "max_overlap_blend_frames": BLEND_FRAMES,
                                   "ema_alpha": EMA_ALPHA},
+                    "curvature_profile": {"name": PROFILE, "lambda": CURVATURE_WEIGHT, "envelope_radius": ENVELOPE_RADIUS,
+                                          "controller_simulated": False},
                     "mae_by_joint": _per_joint(np.abs(predicted - target).mean(axis=0)),
                     "smoothed_mae_by_joint": _per_joint(np.abs(smoothed - target).mean(axis=0)),
+                    "curvature_mae_by_joint": _per_joint(np.abs(curvature - target).mean(axis=0)),
                     "second_difference_rms_per_frame_squared": {
-                        "raw": _roughness(predicted), "smoothed": _roughness(smoothed)}}
+                        "raw": _roughness(predicted), "smoothed": _roughness(smoothed),
+                        "curvature": _roughness(curvature)}}
         (staged / ARTIFACTS[2]).write_text(json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                                            encoding="utf-8")
         staged.rename(output)

@@ -52,6 +52,8 @@ class Args:
     record: bool = False
     # BPX Pi05 only: replace the model's physical joint state with zeros before normalization.
     bpx_zero_state: bool = False
+    # BPX only: smooth arm/head positions on the already decoded action chunk.
+    bpx_smooth_actions: bool = False
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
@@ -110,6 +112,13 @@ def main(args: Args) -> None:
     # Record the policy's behavior.
     if args.record:
         policy = _policy.PolicyRecorder(policy, "policy_records")
+
+    if args.bpx_smooth_actions:
+        from openpi.policies.bpx_action_smoothing import SmoothedBpxPolicy
+
+        policy = SmoothedBpxPolicy(policy, policy_metadata or {})
+        policy_metadata = policy.metadata
+        logging.info("BPX action smoothing enabled: %s", policy_metadata["bpx_action_smoothing"])
 
     hostname = socket.gethostname()
     local_ip = socket.gethostbyname(hostname)
