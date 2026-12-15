@@ -101,13 +101,31 @@
 
       <section class="card panel" data-panel="serve"><div class="section-title"><h2><em>06</em>Checkpoint 推理服务</h2><span>自动扫描完整 checkpoint，监听 23789（与工控机一致）</span></div><div class="grid three">
         <label class="wide">Config name（由 checkpoint 自动匹配）<input id="serveConfig" readonly /></label><label class="wide">全部完整 checkpoint<select id="serveCheckpoint"><option value="">正在扫描…</option></select><small>同时扫描新盘、旧盘和手动填写的训练 Checkpoint 根目录。</small></label><label>CUDA 设备<input id="serveCudaDevices" value="2,3" /></label><label>XLA 显存比例<input id="serveMemoryFraction" value="0.96" /></label>
-      </div><label class="check"><input id="serveSmoothActions" type="checkbox" /> 启用双臂／头部曲率平滑（默认关闭，先 dry-run 验证）</label><div class="buttons"><button id="refreshCheckpoints">刷新 Checkpoint</button><button id="startServe" class="primary">启动模型推理</button><button id="startZeroStateServe" disabled>启动关节状态置零推理</button><button id="stopServe" class="danger">停止模型推理</button></div><p class="config-note">置零仅作用于模型输入（归一化前）；保留实时图像、指令和动作解码所需的真实反馈。切换前先停用机器人策略，再停止当前推理服务。</p></section>
+      </div><label class="check"><input id="serveSmoothActions" type="checkbox" /> 启用双臂／头部曲率平滑（默认关闭，先 dry-run 验证）</label><div class="buttons"><button id="refreshCheckpoints">刷新 Checkpoint</button><button id="startServe" class="primary">启动模型推理</button><button id="startZeroStateServe" disabled>启动关节状态置零推理</button><button id="stopServe" class="danger">停止模型推理</button></div><p class="config-note">置零仅作用于模型输入（归一化前）；保留实时图像、指令和动作解码所需的真实反馈。切换前先停用机器人策略，再停止当前推理服务。</p>
+      <details class="config-note"><summary><strong>单条示教离线回放 · 预测与示教对比</strong></summary>
+        <p>用上方选中的 checkpoint，不启动 23789，不连接机器人；GPU 沿用上方设置。</p>
+        <div class="grid three">
+          <label class="wide">LeRobot 数据集目录（可选）<input id="replayDataset" placeholder="留空：自动选训练划分记录的数据；否则按 Config" /></label>
+          <label>重预测间隔（帧）<input id="replayStride" type="number" min="1" max="30" value="15" required /></label>
+          <label class="wide">Episode<select id="replayEpisode"><option value="">先加载轨迹列表</option></select></label>
+        </div>
+        <p id="replaySourceStatus" role="status"></p>
+        <div class="buttons"><button id="loadReplayEpisodes" type="button">加载轨迹列表</button><button id="startEpisodeReplay" class="primary" type="button" disabled>绘制动作轨迹</button></div>
+      </details></section>
 
       <section class="monitor"><article class="card jobs"><div class="title"><h2>任务记录</h2><button id="refreshJobs">刷新</button></div><div id="jobList">暂无任务</div></article><article class="card details"><div class="title"><div><small id="selectedKind">NO JOB</small><h2 id="selectedTitle">选择任务查看详情</h2></div><button id="cancelJob" class="danger" hidden>终止任务</button></div><div class="progress-line"><span id="progressText">0 / 0</span><strong id="progressPercent">0%</strong></div><progress id="progressBar" max="100" value="0"></progress><div class="metrics"><div><span id="metricLossLabel">LOSS</span><strong id="metricLoss">—</strong></div><div>GRAD NORM<strong id="metricGrad">—</strong></div><div>LEARNING RATE<strong id="metricLr">—</strong></div><div>STATUS<strong id="metricStatus">—</strong></div></div>
         <div class="validation-metrics"><div>训练参考 loss（eval）<strong id="metricTrainEval">—</strong></div><div>验证 loss<strong id="metricValidation">—</strong></div><div>验证 − 训练<strong id="metricGap">—</strong></div><div>最佳验证 step<strong id="metricBestStep">—</strong></div></div>
         <p id="overfitHint" class="config-note">等待独立验证指标</p><p id="stage2Metrics" class="config-note" hidden></p><div class="chart-toolbar"><label><span id="lossViewLabel">训练曲线</span><select id="lossView"><option value="trend">稳健去毛刺趋势（Hampel + EMA）</option><option value="raw">原始训练 loss（保留全部峰值）</option></select></label><span id="lossPeakCount"></span></div>
         <div class="charts"><svg id="lossChart" viewBox="0 0 600 170"></svg><svg id="normChart" viewBox="0 0 600 170"></svg></div><h3>训练参考 / 验证 loss（同一 eval 模式，原始值）</h3><svg id="validationChart" viewBox="0 0 600 230"></svg><details><summary>受控命令与环境</summary><pre id="commandText">—</pre></details><pre id="jobLog" class="log">任务日志将在这里显示。</pre></article></section>
       <section class="card" id="selectionResults" hidden><div class="section-title"><h2>多指标选模结果</h2><span id="selectionStatus">等待评估</span></div><p id="selectionReason"></p><p>推荐 Checkpoint：<code id="selectionPath">—</code></p><pre id="selectionWarnings"></pre><button id="useSelectedInit">将推荐权重填入下一轮微调</button><p>该结果不同于“Validation Loss 最低 step”。离线指标不能替代真机成功率或独立 VLM 基准。</p><img id="selectionPlot" alt="固定评估集上的动作质量与语言响应趋势" style="max-width:100%;height:auto" hidden /></section>
+      <section class="card" id="episodeReplayResults" hidden>
+        <div class="section-title"><h2>离线动作回放结果</h2></div>
+        <p id="episodeReplayTitle"></p><p id="episodeReplayModel"></p>
+        <p>蓝：录制的示教动作指令；橙：原始预测；绿：曲率平滑（夹爪不改）。回放没有模拟工控机时序或闭环，不代表真机抓取成功。</p>
+        <div class="buttons"><a id="episodeReplayOpen" target="_blank" rel="noopener">查看原图</a><a id="episodeReplayCsv" download="trajectory.csv">下载逐帧 CSV</a><a id="episodeReplayJson" download="metrics.json">下载指标 JSON</a></div>
+        <img id="episodeReplayPlot" alt="双臂、双夹爪、头部 18 维绝对动作对比" style="width:100%;height:auto" />
+        <details><summary>查看回放输入的三路相机</summary><img id="episodeReplayCameras" alt="示教三路相机预览" loading="lazy" style="width:100%;height:auto" /></details>
+      </section>
     </main><datalist id="bpxConfigNames"></datalist><div id="toast"></div><script src="/static/app.js"></script>
   </body>
 </html>

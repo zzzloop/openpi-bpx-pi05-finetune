@@ -452,3 +452,28 @@ def build_policy_serve(values: Mapping[str, object]) -> CommandSpec:
             "XLA_PYTHON_CLIENT_MEM_FRACTION": f"{memory_fraction:.4g}",
         },
     )
+
+
+def build_episode_replay(project_root, values, source, *, episode: int, output: pathlib.Path) -> CommandSpec:
+    config = _name(str(values["config_name"]), "回放配置名")
+    checkpoint = _existing_directory(str(values["checkpoint_dir"]), "checkpoint 目录")
+    if not all((checkpoint / child).is_dir() for child in ("params", "assets")):
+        raise ValueError("回放需要含 params/ 和 assets/ 的完整 BPX checkpoint")
+    cuda = str(values.get("cuda_devices", "2,3")).strip()
+    fraction = float(values.get("memory_fraction", 0.96))
+    if not _CUDA_DEVICES.fullmatch(cuda) or not 0.1 <= fraction <= 1:
+        raise ValueError("GPU 编号或显存比例不符合推理设置")
+    stride = _positive(int(values.get("stride", 15)), "重预测帧间隔", maximum=30)
+    if episode not in {row["index"] for row in source.episodes}:
+        raise ValueError("请选择当前数据列表中的 episode")
+    argv = [sys.executable, "-u", "examples/bpx/evaluate_bpx_lerobot_checkpoint.py",
+            "--checkpoint-dir", str(checkpoint), "--config-name", config, "--dataset-root", str(source.dataset),
+            "--episode-indices", str(episode), "--stride", str(stride), "--seeds", "42", "--output-dir", str(output),
+            "--studio-replay"]
+    if source.manifest is not None:
+        argv.extend(("--validation-manifest", str(source.manifest)))
+    return CommandSpec(tuple(argv), project_root, env={
+        **_data_environment(values), "CUDA_VISIBLE_DEVICES": cuda,
+        "XLA_PYTHON_CLIENT_MEM_FRACTION": f"{fraction:.4g}",
+        "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "MPLBACKEND": "Agg",
+    })

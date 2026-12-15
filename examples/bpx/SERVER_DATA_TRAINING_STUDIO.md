@@ -85,6 +85,12 @@ python scripts/verify_bpx_studio.py
 
 ## 推荐操作顺序
 
+### π₀.₅ 单条示教回放
+
+在 `8866` 的「06 · 模型推理」中选择完整 checkpoint，在「单条示教离线回放」点「加载轨迹列表」，选择一条 episode，再点「绘制动作轨迹」。默认优先读该实验 `monitoring/validation_split.json` 指向的数据，只列出通过数据指纹与来源复核的验证 episode；没有匹配的训练划分时，只标为参考回放。可以填写另一个一代 BPX 30 Hz、标准 18 维 LeRobot 数据集的完整目录。片段至少要有一个完整动作块。
+
+任务复用 π₀.₅ 推理的 Config、checkpoint 内的归一化资产和普通语言输入，固定噪声种子 42；按所选间隔从示教画面及状态重新预测，不读取真实机器人。图表和 CSV 保留示教、原始预测、同批预测的曲率平滑；另附三路相机预览和指标 JSON。原始训练评估和在线推理设置均不变，回放不模拟工控机换块或闭环。训练或在线服务占用同一工作台时，等待任务结束再开回放。需要该环境已有的本地 Pi05 tokenizer 缓存。结果保存在工作台状态目录的 `episode_replays/`，任务历史可以重新打开。
+
 ### 归一化进度与启动诊断
 
 `Downloading data: 80/80`、`Generating train split: ... examples` 是 LeRobot/Hugging Face 初始化数据/缓存的日志，**不是归一化完成**，也不是本项目的训练/验证留出划分。Studio 只把 `Computing stats: ...` 计入归一化进度；保存文件并成功退出前最多显示99.9%，最终以任务`succeeded`和对应`norm_stats.json`为准。

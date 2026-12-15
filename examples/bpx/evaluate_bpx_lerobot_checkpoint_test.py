@@ -54,3 +54,27 @@ def test_comparison_rejects_changed_data_prompt_noise_or_norm(key):
     right = {**left, key: "changed"}
     with pytest.raises(ValueError, match=key):
         check_pairing([left, right])
+
+
+def test_stitched_windows_use_latest_chunk_and_cover_tail():
+    origins = evaluation.query_frames(67, 30, 15)
+    chunks = np.stack([np.tile(float(i), (30, 18)) for i in range(len(origins))])
+    stitched = evaluation.stitched_actions(origins, chunks, 67)
+    assert stitched.shape == (67, 18)
+    np.testing.assert_array_equal(stitched[:, 0], np.searchsorted(origins, np.arange(67), side="right") - 1)
+    with pytest.raises(ValueError, match="gap"):
+        evaluation.stitched_actions([0, 31], chunks[:2], 60)
+
+
+def test_studio_writes_full_figure_and_frame_aligned_csv(tmp_path):
+    actions = np.zeros((35, 18), dtype=np.float32)
+    chunks = np.zeros((2, 30, 18), dtype=np.float32)
+    chunks[0, 2, 0] = .1
+    chunks[:, 10:, 7] = .08
+    report = {"episode_index": 190}
+    evaluation._write_trajectory(tmp_path, np.array([0, 5]), chunks, actions, report)
+    assert (tmp_path / "trajectory.png").read_bytes().startswith(b"\x89PNG")
+    csv = (tmp_path / "trajectory.csv").read_text().splitlines()
+    assert len(csv) == 36 and csv[-1].split(",")[2] == "5"
+    assert report["stitched"]["frames"] == 35
+    assert report["stitched"]["mae_raw"][7] == report["stitched"]["mae_curvature"][7]

@@ -217,6 +217,15 @@ class JobManager:
                 raise ValueError("记录的训练目录名称不安全")
         return base / config_name / options["exp-name"]
 
+    def episode_replay_directory(self, job_id: str) -> pathlib.Path:
+        record = self.get(job_id)
+        if record["kind"] != "episode_replay" or record["status"] != "succeeded":
+            raise ValueError("该任务没有已完成的回放图表")
+        argv = json.loads(pathlib.Path(record["log_path"]).with_name("spec.json").read_text(encoding="utf-8"))["argv"]
+        output = pathlib.Path(argv[argv.index("--output-dir") + 1])
+        episode = int(argv[argv.index("--episode-indices") + 1])
+        return output / f"episode_{episode:06d}"
+
     def _start_watcher(self, job_id: str) -> None:
         threading.Thread(target=self._watch, args=(job_id,), daemon=True, name=f"bpx-job-{job_id}").start()
 

@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import subprocess
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi import HTTPException
@@ -23,6 +24,7 @@ from pydantic import Field
 import uvicorn
 
 from openpi.bpx_studio.commands import build_audit
+from openpi.bpx_studio.commands import build_episode_replay
 from openpi.bpx_studio.commands import build_hdf5_export
 from openpi.bpx_studio.commands import build_normalize
 from openpi.bpx_studio.commands import build_policy_serve
@@ -32,6 +34,7 @@ from openpi.bpx_studio.commands import build_validation_split
 from openpi.bpx_studio.commands import build_probe_suite
 from openpi.bpx_studio.jobs import JobManager
 from openpi.bpx_studio.config_profile import read_config_binding
+from openpi.bpx_studio.episode_replay import REPLAY_FILES, resolve_source
 from openpi.bpx_studio.status_probe import CachedProbe
 from openpi.bpx_studio.spike_viewer import load_spike_trace
 from openpi.bpx_studio.spike_viewer import summarize_spike_report
@@ -147,6 +150,16 @@ class ServeRequest(BaseModel):
     memory_fraction: float = Field(default=0.96, ge=0.1, le=1.0)
     bpx_zero_state: bool = False
     bpx_smooth_actions: bool = False
+
+
+class EpisodeReplayRequest(DataEnvironment):
+    checkpoint_dir: str
+    checkpoint_root: str = ""
+    dataset_root: str = ""
+    episode: int = Field(ge=0)
+    stride: int = Field(default=15, ge=1, le=30)
+    cuda_devices: str = "2,3"
+    memory_fraction: float = Field(default=0.96, ge=0.1, le=1.0)
 
 
 def default_paths(data_root: pathlib.Path) -> dict[str, str]:
@@ -348,6 +361,7 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
     paths = default_paths(data_root)
     new_checkpoint_root = pathlib.Path(paths["checkpoint_root"]).resolve()
     legacy_checkpoint_root = pathlib.Path(paths["legacy_checkpoint_root"]).resolve()
+    replay_root = (state_dir / "episode_replays").resolve()
 
     def start(kind: str, builder):
         try:
@@ -401,6 +415,30 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
             for record in _checkpoints(root):
                 records.setdefault(record["path"], record)
         return _sort_checkpoints(records.values())
+
+    def replay_source(checkpoint_dir, checkpoint_root, hf_lerobot_home, dataset_root):
+        if not checkpoint_dir.strip():
+            raise ValueError("请先选择一个完整的 π₀.₅ checkpoint")
+        path = pathlib.Path(checkpoint_dir).expanduser().resolve()
+        record = next((row for row in checkpoints(checkpoint_root) if row["path"] == str(path)), None)
+        if record is None:
+            raise ValueError("回放只接受模型下拉框中已扫描的完整 checkpoint")
+        try:
+            source = resolve_source(project_root, path, record["config_name"],
+                                    hf_lerobot_home or paths["hf_lerobot_home"], dataset_root)
+        except (OSError, SyntaxError, IndexError, KeyError, TypeError) as error:
+            raise ValueError(f"无法读取数据集或训练划分：{error}") from error
+        return record, source
+
+    @app.get("/api/replay/episodes")
+    def replay_episodes(checkpoint_dir: str, checkpoint_root: str = "", hf_lerobot_home: str = "", dataset_root: str = ""):
+        try:
+            record, source = replay_source(checkpoint_dir, checkpoint_root, hf_lerobot_home, dataset_root)
+            return {"config_name": record["config_name"], "dataset_path": str(source.dataset),
+                    "validation_manifest": str(source.manifest) if source.manifest else None,
+                    "episodes": source.episodes}
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/api/next-experiment")
     def next_experiment(config_name: str = DEFAULT_CONFIG_NAME, checkpoint_root: str = ""):
@@ -510,6 +548,19 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
             raise HTTPException(status_code=404, detail="选模图尚未生成")
         return FileResponse(path, media_type="image/png")
 
+    @app.get("/api/jobs/{job_id}/replay/{filename}")
+    def job_replay_file(job_id: str, filename: str):
+        if filename not in REPLAY_FILES:
+            raise HTTPException(status_code=404, detail="不是可下载的回放文件")
+        try:
+            directory = manager.episode_replay_directory(job_id)
+            path = (directory / filename).resolve()
+            if path.parent.parent.parent != replay_root or path != directory / filename or not path.is_file():
+                raise ValueError("未找到回放文件")
+        except (OSError, KeyError, ValueError, IndexError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        return FileResponse(path, media_type=REPLAY_FILES[filename])
+
     @app.post("/api/jobs/selection-suite")
     def start_probe_suite(request: ProbeSuiteRequest):
         return start("selection_suite", lambda: build_probe_suite(project_root, request.model_dump()))
@@ -546,6 +597,18 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
     @app.post("/api/jobs/serve")
     def start_serve(request: ServeRequest):
         return start("policy_serve", lambda: build_policy_serve(request.model_dump()))
+
+    @app.post("/api/jobs/episode-replay")
+    def start_episode_replay(request: EpisodeReplayRequest):
+        def build():
+            record, source = replay_source(request.checkpoint_dir, request.checkpoint_root,
+                                           request.hf_lerobot_home, request.dataset_root)
+            return build_episode_replay(
+                project_root, {**request.model_dump(), "config_name": record["config_name"]}, source,
+                episode=request.episode, output=replay_root / uuid4().hex,
+            )
+
+        return start("episode_replay", build)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel(job_id: str):

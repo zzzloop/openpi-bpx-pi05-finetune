@@ -16,7 +16,9 @@ import time
 
 import numpy as np
 
+from openpi.bpx_studio.episode_replay import inspect_dataset, split_matches
 from openpi.policies import bpx_constants as constants
+from openpi.policies.bpx_action_smoothing import PROFILE, smooth_chunk
 
 
 def _json(path):
@@ -57,6 +59,54 @@ def action_errors(samples: np.ndarray, targets: np.ndarray) -> dict:
             "first_step_per_joint_mae": np.abs(error[:, :, 0]).mean(axis=(0, 1)).tolist()}
 
 
+def stitched_actions(origins, chunks, frame_count):
+    """Use each chunk only until the next query; cover every frame exactly once."""
+    starts = np.asarray(origins, dtype=int)
+    if len(starts) != len(chunks) or not len(starts) or starts[0] != 0:
+        raise ValueError("Replay windows must begin at frame zero")
+    counts = np.diff(np.append(starts, frame_count))
+    if np.any((counts < 1) | (counts > chunks.shape[1])):
+        raise ValueError("Replay windows leave a gap or have repeated origins")
+    return np.concatenate([chunk[:n] for chunk, n in zip(chunks, counts, strict=True)])
+
+
+def _write_trajectory(output, origins, samples, action, report):
+    from matplotlib import pyplot as plt
+
+    raw = stitched_actions(origins, samples, len(action))
+    smooth = stitched_actions(origins, np.stack([smooth_chunk(chunk) for chunk in samples]), len(action))
+    names = constants.BPX_EFFECTIVE_JOINT_NAMES
+    frames = np.arange(len(action))
+    fig, axes = plt.subplots(6, 3, figsize=(15, 14), sharex=True, constrained_layout=True)
+    try:
+        for n, axis in enumerate(axes.flat):
+            gripper = n in constants.BPX_EFFECTIVE_GRIPPER_INDICES
+            axis.plot(frames, action[:, n], color="#1762a1", linewidth=1.2, label="Demonstration")
+            axis.plot(frames, raw[:, n], color="#c27041", linewidth=.85, label="Raw prediction")
+            if not gripper:
+                axis.plot(frames, smooth[:, n], color="#178566", linewidth=1.1, label="Curvature")
+            axis.set_title(f"{names[n]} ({'BPX units' if gripper else 'rad'})", fontsize=9)
+            axis.grid(alpha=.18)
+        axes.flat[0].legend(fontsize=8)
+        fig.suptitle(f"BPX Pi05 | episode {report['episode_index']} | open-loop, recorded observations")
+        fig.supxlabel("Episode frame at 30 Hz")
+        fig.savefig(output / "trajectory.png", dpi=135)
+    finally:
+        plt.close(fig)
+    with (output / "trajectory.csv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["frame", "time_sec", "observation_frame", *(f"target_{name}" for name in names),
+                         *(f"raw_{name}" for name in names), *(f"curvature_{name}" for name in names)])
+        starts = origins[np.searchsorted(origins, frames, side="right") - 1]
+        writer.writerows([i, i / constants.BPX_FPS, anchor, *target, *pred, *filtered]
+                         for i, anchor, target, pred, filtered in zip(frames, starts, action, raw, smooth, strict=True))
+    report["stitched"] = {
+        "frames": len(action), "curvature_profile": PROFILE,
+        "mae_raw": np.abs(raw - action).mean(axis=0).tolist(),
+        "mae_curvature": np.abs(smooth - action).mean(axis=0).tolist(),
+    }
+
+
 def resolve_checkpoint(path: pathlib.Path) -> pathlib.Path:
     path = path.expanduser().resolve()
     if path.is_file():
@@ -85,6 +135,7 @@ def _plot_cameras(output, dataset, origins):
 
 def evaluate(args):
     checkpoint = resolve_checkpoint(args.checkpoint_dir)
+    studio_replay = getattr(args, "studio_replay", False)
     source = args.dataset_root.expanduser().resolve()
     output = args.output_dir.expanduser().resolve()
     if output.exists() or output.is_relative_to(source) or output.is_relative_to(checkpoint):
@@ -95,16 +146,7 @@ def evaluate(args):
         raise ValueError("Positive stride/num_steps and at least one episode are required")
     if len(set(args.episode_indices)) != len(args.episode_indices) or min(args.episode_indices) < 0:
         raise ValueError("Use distinct nonnegative episode indices")
-    info = _json(source / "meta/info.json")
-    for key in ("observation.state", "action"):
-        feature = info["features"][key]
-        if tuple(feature["shape"]) != (18,) or tuple(feature.get("names", [])) != constants.BPX_EFFECTIVE_JOINT_NAMES:
-            raise ValueError(f"Not the canonical FIRST-generation BPX effective18 contract: {key}")
-    if float(info["fps"]) != 30:
-        raise ValueError("This first-generation evaluator requires the recorded 30Hz contract")
-    for camera in constants.BPX_IMAGE_KEYS:
-        if tuple(info["features"][f"observation.images.{camera}"]["shape"]) != (360, 640, 3):
-            raise ValueError(f"Expected RGB 640x360: {camera}")
+    records, fingerprint = inspect_dataset(source)
 
     # Local replay must not download/repair a dataset from the Hub.
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -113,23 +155,34 @@ def evaluate(args):
     from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
     from openpi.policies import policy_config
     from openpi.training import config, validation_split
-    import evaluate_bpx_episode_server as plots
     from smoke_test_bpx_checkpoint import validate_output_contract
     from validate_bpx_lerobot import _to_rgb_uint8
 
     train_config = config.get_config(args.config_name)
     if not isinstance(train_config.data, config.LeRobotBpxDataConfig):
         raise ValueError("Use a BPX policy config, not another embodiment")
-    records, fingerprint = validation_split.inventory(source)
     heldout = set()
     if args.validation_manifest:
         split = validation_split.load_split(args.validation_manifest)
-        if pathlib.Path(split["dataset_root"]).resolve() != source or split["metadata_sha256"] != fingerprint:
+        if not split_matches(split, source, records, fingerprint):
             raise ValueError("Validation manifest does not match this dataset")
         heldout = set(split["validation_episodes"])
     available = {int(row["episode_index"]) for row in records}
     if set(args.episode_indices)-available:
         raise ValueError("Requested episode is not in this dataset")
+    if studio_replay:
+        if not getattr(train_config.model, "pi05", False):
+            raise ValueError("Studio replay requires a first-generation BPX Pi05 config")
+        if len(args.seeds) != 1 or len(args.episode_indices) != 1 or args.stride > train_config.model.action_horizon:
+            raise ValueError("Studio replay requires one seed, one episode and stride no greater than the action horizon")
+        if args.validation_manifest and not set(args.episode_indices) <= heldout:
+            raise ValueError("Studio replay only accepts validation episodes when a training split is present")
+        if int(records[args.episode_indices[0]]["length"]) < train_config.model.action_horizon:
+            raise ValueError(f"Episode must have at least {train_config.model.action_horizon} recorded frames")
+        tokenizer = pathlib.Path(os.environ.get("OPENPI_DATA_HOME", "~/.cache/openpi")).expanduser()
+        tokenizer /= "big_vision/paligemma_tokenizer.model"
+        if not tokenizer.is_file():
+            raise FileNotFoundError(f"Local pi0.5 tokenizer missing: {tokenizer}. Prepare the existing inference cache first.")
     asset_id = train_config.data.assets.asset_id or train_config.data.repo_id
     norm = checkpoint / "assets" / asset_id / "norm_stats.json"
     if not norm.is_file():
@@ -182,7 +235,7 @@ def evaluate(args):
                 per_seed.append(constants.to_effective_joints(raw))
             samples.append(per_seed)
             prompts.append(task)
-            print(f"episode={episode} {position+1}/{len(origins)} frame={frame}", flush=True)
+            print(f"[BPX REPLAY] {position+1}/{len(origins)} frame={frame}", flush=True)
         samples = np.asarray(samples, dtype=np.float32)
         destination = output / f"episode_{episode:06d}"
         destination.mkdir()
@@ -195,20 +248,25 @@ def evaluate(args):
                   "round_trip_ms_including_first_compile": latency, **action_errors(samples, targets),
                   "uncertainty_note": "Plot bands are noise-seed SD, not confidence intervals; overlapping chunks are dependent",
                   "ground_truth_note": "Target is recorded teleop action; observation.state may include estimated Feetech feedback, not a robot rollout"}
-        (destination / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-        np.savez_compressed(destination / "predictions.npz", query_indices=origins, samples=samples, targets=targets,
-                            full_episode_actions=action)
-        with (destination / "per_joint_metrics.csv").open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(["index", "joint", "unit", "mae_all_seeds", "rmse_all_seeds", "first_step_mae"])
-            for joint, name in enumerate(constants.BPX_EFFECTIVE_JOINT_NAMES):
-                writer.writerow([joint, name, "legacy_gripper_coordinate" if joint in (7, 15) else "rad",
-                                 report["per_joint_mae"][joint], report["per_joint_rmse"][joint],
-                                 report["first_step_per_joint_mae"][joint]])
-        mean, sd = samples.mean(axis=1), samples.std(axis=1)
-        plots.plot_joint_curves(destination, origins, mean, sd, action)
-        plots.plot_chunk_overlay(destination, origins, mean, sd, targets)
+        if studio_replay:
+            _write_trajectory(destination, origins, samples[:, 0], action, report)
+        else:
+            import evaluate_bpx_episode_server as plots
+
+            np.savez_compressed(destination / "predictions.npz", query_indices=origins, samples=samples, targets=targets,
+                                full_episode_actions=action)
+            with (destination / "per_joint_metrics.csv").open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["index", "joint", "unit", "mae_all_seeds", "rmse_all_seeds", "first_step_mae"])
+                for joint, name in enumerate(constants.BPX_EFFECTIVE_JOINT_NAMES):
+                    writer.writerow([joint, name, "legacy_gripper_coordinate" if joint in (7, 15) else "rad",
+                                     report["per_joint_mae"][joint], report["per_joint_rmse"][joint],
+                                     report["first_step_per_joint_mae"][joint]])
+            mean, sd = samples.mean(axis=1), samples.std(axis=1)
+            plots.plot_joint_curves(destination, origins, mean, sd, action)
+            plots.plot_chunk_overlay(destination, origins, mean, sd, targets)
         _plot_cameras(destination, dataset, origins)
+        (destination / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
         print(f"OFFLINE REPLAY PASS: episode={episode}; output={destination}", flush=True)
 
 
@@ -223,6 +281,7 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=[101, 202, 303])
     parser.add_argument("--num-steps", type=int, default=10)
     parser.add_argument("--validation-manifest", type=pathlib.Path)
+    parser.add_argument("--studio-replay", action="store_true", help="One episode/seed; write a full timeline and camera plot")
     evaluate(parser.parse_args())
 
 

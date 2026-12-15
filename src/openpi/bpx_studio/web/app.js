@@ -636,6 +636,83 @@ $("stopServe").onclick = async () => {
   }
 };
 
+let replayListKey = "";
+let shownReplay = null;
+function replaySourceInputs() {
+  return {
+    checkpoint_dir: value("serveCheckpoint"), checkpoint_root: value("checkpointRoot"),
+    hf_lerobot_home: value("hfLerobotHome"), dataset_root: value("replayDataset"),
+  };
+}
+function resetReplayList() {
+  replayListKey = "";
+  $("replayEpisode").replaceChildren(new Option("先加载轨迹列表", ""));
+  $("replaySourceStatus").textContent = "";
+  $("startEpisodeReplay").disabled = true;
+}
+$("replayDataset").addEventListener("input", resetReplayList);
+$("loadReplayEpisodes").onclick = async () => {
+  const query = new URLSearchParams(replaySourceInputs());
+  const key = query.toString();
+  resetReplayList();
+  $("loadReplayEpisodes").disabled = true;
+  $("replaySourceStatus").textContent = "正在读取本地元数据…";
+  try {
+    const data = await api(`/api/replay/episodes?${query}`);
+    if (key !== new URLSearchParams(replaySourceInputs()).toString()) return;
+    $("replayEpisode").replaceChildren(new Option("选择一条轨迹", ""),
+      ...data.episodes.map((row) => new Option(`Episode ${row.index} · ${row.frames} 帧 · ${row.task}`, row.index)));
+    $("replaySourceStatus").textContent = `${data.dataset_path} · ${data.episodes.length} 条 · ${data.validation_manifest
+      ? "按该训练实验保存的验证划分" : "未绑定此数据的训练验证划分，仅作参考回放"}`;
+    replayListKey = key;
+  } catch (error) {
+    $("replaySourceStatus").textContent = error.message;
+  } finally {
+    $("loadReplayEpisodes").disabled = false;
+  }
+};
+$("replayEpisode").onchange = () => { $("startEpisodeReplay").disabled = !$("replayEpisode").value; };
+$("startEpisodeReplay").onclick = async () => {
+  const source = replaySourceInputs();
+  if (!replayListKey || replayListKey !== new URLSearchParams(source).toString()) {
+    resetReplayList();
+    return toast("模型或数据目录已变更，请重新加载轨迹列表", true);
+  }
+  if (!value("replayEpisode") || !$("replayStride").reportValidity()) return;
+  $("startEpisodeReplay").disabled = true;
+  try {
+    return await start("/api/jobs/episode-replay", {
+      ...dataEnvironment(), ...source, episode: num("replayEpisode"), stride: num("replayStride"),
+      cuda_devices: value("serveCudaDevices"), memory_fraction: num("serveMemoryFraction"),
+    });
+  } finally {
+    $("startEpisodeReplay").disabled = !value("replayEpisode");
+  }
+};
+
+async function showEpisodeReplay(job) {
+  const section = $("episodeReplayResults");
+  if (job.kind !== "episode_replay" || job.status !== "succeeded") {
+    section.hidden = true;
+    return;
+  }
+  if (shownReplay !== job.id) {
+    section.hidden = true;
+    const url = `/api/jobs/${job.id}/replay/`;
+    const report = await api(url + "metrics.json");
+    if (selectedJob !== job.id) return;
+    const scope = report.heldout_episode ? "该实验的验证划分" : "参考回放";
+    $("episodeReplayTitle").textContent = `Episode ${report.episode_index} · ${report.stitched.frames} 帧 · ${scope} · ${report.prompts?.[0] || ""}`;
+    $("episodeReplayModel").textContent = `${report.config_name} · ${report.checkpoint_path}`;
+    $("episodeReplayPlot").src = $("episodeReplayOpen").href = url + "trajectory.png";
+    $("episodeReplayCameras").src = url + "camera_contact_sheet.png";
+    $("episodeReplayCsv").href = url + "trajectory.csv";
+    $("episodeReplayJson").href = url + "metrics.json";
+    shownReplay = job.id;
+  }
+  section.hidden = false;
+}
+
 function human(bytes) {
   if (!Number.isFinite(bytes)) return "—";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -763,6 +840,7 @@ async function show(job) {
   $("commandText").textContent = `${Object.entries(job.environment || {}).map(([key, val]) => `${key}=${val}`).join("\n")}\n${job.command}`;
   $("cancelJob").hidden = !["queued", "running", "cancelling"].includes(job.status);
   try {
+    await showEpisodeReplay(job);
     $("jobLog").textContent = (await api(`/api/jobs/${job.id}/log`)).text || "日志尚未产生";
     const metrics = await api(`/api/jobs/${job.id}/metrics`);
     selectedMetrics = metrics;
@@ -860,6 +938,7 @@ $("refreshJobs").onclick = refreshJobs;
 $("refreshSystem").onclick = refreshSystem;
 
 function applyCheckpointConfig() {
+  if (replayListKey !== new URLSearchParams(replaySourceInputs()).toString()) resetReplayList();
   const selected = checkpointRecords.find((item) => item.path === value("serveCheckpoint"));
   if (selected) {
     $("serveConfig").value = selected.config_name;

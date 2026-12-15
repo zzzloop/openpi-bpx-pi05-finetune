@@ -19,6 +19,16 @@ def parse_progress_line(
     clean = _ANSI.sub("", line).replace("\r", "").strip()
     if not clean:
         return None
+    if job_kind == "episode_replay":
+        if not clean.startswith("[BPX REPLAY] "):
+            return None
+        message = clean.removeprefix("[BPX REPLAY] ")
+        replay = re.match(r"(\d+)/(\d+) frame=\d+", message)
+        if replay:
+            current, total = map(int, replay.groups())
+            return {"kind": "progress", "current": current, "total": total,
+                    "percent": min(99.9, current / max(1, total) * 100), "phase": "离线动作预测 / 输出图表"}
+        return {"kind": "phase", "phase": message}
     if job_kind == "normalize":
         if clean.startswith("[BPX NORM] "):
             return {"kind": "phase", "phase": clean.removeprefix("[BPX NORM] ")}
