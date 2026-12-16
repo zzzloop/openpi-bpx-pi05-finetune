@@ -250,6 +250,18 @@ class Pi0(_model.BaseModel):
         )
         return self.action_out_proj(output[:, -self.action_horizon:])
 
+    def evaluation_task_attention(self, observation: _model.Observation, task_token_mask):
+        """Offline, unaugmented probe of the same final-two-layer attention as QDFM."""
+        observation = _model.preprocess_observation(None, observation, train=False)
+        prefix, mask, ar = self.embed_prefix(observation)
+        patches = (prefix.shape[1] - task_token_mask.shape[1]) // len(observation.images)
+        # Prefix queries cannot see the action suffix under the Pi05 mask.
+        _, _, attention = self.PaliGemma.llm(
+            [prefix, None], mask=make_attn_mask(mask, ar), positions=jnp.cumsum(mask, axis=1) - 1,
+            attention_probe=(task_token_mask & observation.tokenized_prompt_mask, mask[:, :patches]),
+        )
+        return attention
+
     @override
     def sample_actions(
         self,

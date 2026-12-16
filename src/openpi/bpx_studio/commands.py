@@ -477,3 +477,42 @@ def build_episode_replay(project_root, values, source, *, episode: int, output: 
         "XLA_PYTHON_CLIENT_MEM_FRACTION": f"{fraction:.4g}",
         "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "MPLBACKEND": "Agg",
     })
+
+
+def build_counterfactual_probe(project_root, values, output: pathlib.Path) -> CommandSpec:
+    cuda = str(values["cuda_devices"]).strip()
+    fraction = float(values["memory_fraction"])
+    a, b = (values[name].strip() for name in ("l1", "l2"))
+    if not _CUDA_DEVICES.fullmatch(cuda) or not 0.1 <= fraction <= 1:
+        raise ValueError("GPU 编号或显存比例不符合推理设置")
+    if any(not text or not text.isascii() or len(text) > 256 for text in (a, b)) or a == b:
+        raise ValueError("请填写两条不同的英文任务指令（各不超过 256 字符）")
+    argv = [sys.executable, "-u", "-m", "openpi.bpx_studio.counterfactual_probe",
+            "--naive", str(values["naive"]), "--qdfm", str(values["qdfm"]),
+            f"--l1={a}", f"--l2={b}", "--output", str(output)]
+    if values["dataset"].strip():
+        if values["oa_npz"].strip() or values["ob_npz"].strip():
+            raise ValueError("只选一种输入：LeRobot 或两份 NPZ，不能混用")
+        dataset = _existing_directory(values["dataset"], "LeRobot 数据集目录")
+        if not (dataset / "meta/info.json").is_file():
+            raise ValueError("请填写直接包含 meta/info.json 的 LeRobot 目录")
+        argv.extend(("--dataset", str(dataset)))
+        for layout in ("oa", "ob"):
+            episode = values[f"{layout}_episode"]
+            if episode is None:
+                raise ValueError("LeRobot 模式需要填写 Oa 和 Ob 的 episode 编号")
+            argv.extend((f"--{layout}-episode", str(episode), f"--{layout}-frame", str(values[f"{layout}_frame"])))
+        if values["oa_episode"] == values["ob_episode"]:
+            raise ValueError("请为 Oa、Ob 选择不同的 episode")
+    else:
+        for layout in ("oa", "ob"):
+            requested = values[f"{layout}_npz"].strip()
+            path = pathlib.Path(requested).expanduser().resolve()
+            if not requested or path.suffix.lower() != ".npz" or not path.is_file():
+                raise ValueError(f"请填写 {layout.upper()} 的完整观察 NPZ（不是 MP4 或评分 H5）")
+            argv.extend((f"--{layout}-npz", str(path)))
+    return CommandSpec(tuple(argv), project_root, env={
+        **_data_environment(values), "CUDA_VISIBLE_DEVICES": cuda,
+        "XLA_PYTHON_CLIENT_MEM_FRACTION": f"{fraction:.4g}", "HF_HUB_OFFLINE": "1",
+        "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "MPLBACKEND": "Agg",
+    })

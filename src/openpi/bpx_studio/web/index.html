@@ -111,6 +111,29 @@
         </div>
         <p id="replaySourceStatus" role="status"></p>
         <div class="buttons"><button id="loadReplayEpisodes" type="button">加载轨迹列表</button><button id="startEpisodeReplay" class="primary" type="button" disabled>绘制动作轨迹</button></div>
+      </details>
+      <details class="config-note"><summary><strong>Fig. 4 · 反事实注意力与动作分叉</strong></summary>
+        <p>选 Naive 和 QDFM checkpoint。同一布局使用同一时刻的三路图像和状态，只换 L1/L2。沿用上方 GPU 设置；只做离线前向。</p>
+        <form id="fig4Form">
+          <div class="grid three">
+            <label>Naive checkpoint<select id="fig4Naive" required></select></label>
+            <label>QDFM checkpoint<select id="fig4Qdfm" required></select></label>
+            <label>观测来源<select id="fig4Source"><option value="dataset">LeRobot 两个 Episode</option><option value="npz">两份完整观察 NPZ</option></select></label>
+            <label>指令 L1<input id="fig4L1" required maxlength="256" /></label>
+            <label>指令 L2<input id="fig4L2" required maxlength="256" /></label>
+          </div>
+          <div class="grid three" id="fig4DatasetFields" style="margin-top:10px">
+            <label>LeRobot 数据集完整目录<input id="fig4Dataset" placeholder="/scratch/…/bpx/bpx_v1_counterfactual_v001" /></label>
+            <label>Oa Episode / 帧<input id="fig4OaEpisode" type="number" min="0" placeholder="Episode" /><input id="fig4OaFrame" type="number" min="0" value="0" /></label>
+            <label>Ob Episode / 帧<input id="fig4ObEpisode" type="number" min="0" placeholder="Episode" /><input id="fig4ObFrame" type="number" min="0" value="0" /></label>
+          </div>
+          <div class="grid three" id="fig4NpzFields" style="margin-top:10px" hidden>
+            <label>Oa 观察 NPZ（服务器路径）<input id="fig4OaNpz" /></label>
+            <label>Ob 观察 NPZ（服务器路径）<input id="fig4ObNpz" /></label>
+          </div>
+          <div class="buttons"><button id="startFig4" class="primary" type="submit">生成注意力与动作分叉图</button></div>
+        </form>
+        <p>MP4 和试次评分 H5 不能直接当作模型观测；需三路同步图像及同帧模型坐标 qpos。注意力热区不等于目标识别正确。</p>
       </details></section>
 
       <section class="monitor"><article class="card jobs"><div class="title"><h2>任务记录</h2><button id="refreshJobs">刷新</button></div><div id="jobList">暂无任务</div></article><article class="card details"><div class="title"><div><small id="selectedKind">NO JOB</small><h2 id="selectedTitle">选择任务查看详情</h2></div><button id="cancelJob" class="danger" hidden>终止任务</button></div><div class="progress-line"><span id="progressText">0 / 0</span><strong id="progressPercent">0%</strong></div><progress id="progressBar" max="100" value="0"></progress><div class="metrics"><div><span id="metricLossLabel">LOSS</span><strong id="metricLoss">—</strong></div><div>GRAD NORM<strong id="metricGrad">—</strong></div><div>LEARNING RATE<strong id="metricLr">—</strong></div><div>STATUS<strong id="metricStatus">—</strong></div></div>
@@ -125,6 +148,14 @@
         <div class="buttons"><a id="episodeReplayOpen" target="_blank" rel="noopener">查看原图</a><a id="episodeReplayCsv" download="trajectory.csv">下载逐帧 CSV</a><a id="episodeReplayJson" download="metrics.json">下载指标 JSON</a></div>
         <img id="episodeReplayPlot" alt="双臂、双夹爪、头部 18 维绝对动作对比" style="width:100%;height:auto" />
         <details><summary>查看回放输入的三路相机</summary><img id="episodeReplayCameras" alt="示教三路相机预览" loading="lazy" style="width:100%;height:auto" /></details>
+      </section>
+      <section class="card" id="fig4Results" hidden>
+        <div class="section-title"><h2>Fig. 4 · 反事实离线结果</h2></div>
+        <p id="fig4Prompts"></p>
+        <p>统一色标，显示末两层任务词到左眼图像的注意力。右图量化换指令后的动作差异，不判定抓取正确性。</p>
+        <div class="buttons"><a id="fig4Arrays" download="fig4_arrays.npz">下载原图与数组 NPZ</a><a id="fig4Json" download="fig4.json">下载记录 JSON</a><a id="fig4OaOriginal" download="Oa_left_eye.png">Oa 原图</a><a id="fig4ObOriginal" download="Ob_left_eye.png">Ob 原图</a></div>
+        <a id="fig4AttentionLink" target="_blank" rel="noopener"><img id="fig4Attention" alt="共同色标的八格注意力热图" style="width:100%;height:auto" /></a>
+        <a id="fig4ActionsLink" target="_blank" rel="noopener"><img id="fig4Actions" alt="同一观测切换语言后的动作分叉" style="width:100%;height:auto" /></a>
       </section>
     </main><datalist id="bpxConfigNames"></datalist><div id="toast"></div><script src="/static/app.js"></script>
   </body>

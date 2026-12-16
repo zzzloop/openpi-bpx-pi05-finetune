@@ -91,6 +91,14 @@ python scripts/verify_bpx_studio.py
 
 任务复用 π₀.₅ 推理的 Config、checkpoint 内的归一化资产和普通语言输入，固定噪声种子 42；按所选间隔从示教画面及状态重新预测，不读取真实机器人。图表和 CSV 保留示教、原始预测、同批预测的曲率平滑；另附三路相机预览和指标 JSON。原始训练评估和在线推理设置均不变，回放不模拟工控机换块或闭环。训练或在线服务占用同一工作台时，等待任务结束再开回放。需要该环境已有的本地 Pi05 tokenizer 缓存。结果保存在工作台状态目录的 `episode_replays/`，任务历史可以重新打开。
 
+### Fig. 4：Naive/QDFM 反事实注意力
+
+在「06 · 模型推理」展开「Fig. 4 · 反事实注意力与动作分叉」。选择匹配的 `pi05_bpx_cf_naive_full` 和 `pi05_bpx_cf_ours` 权重，填两条英文指令。请从 Oa、Ob 各选一条轨迹的同一阶段（建议开始伸手前，默认第 0 帧；若全片开头是长等待，先按视频确定目标可见的帧）。每个布局实际只读取一帧，固定三路图像和状态，程序替换语言；两组共享噪声和归一化。禁止用八次执行各自的画面拼成同观测反事实。
+
+- LeRobot 输入：填写直接包含 `meta/info.json` 的数据集目录（例如 `/scratch/bpx_datasets/lerobot/replay15_v003/bpx/bpx_v1_counterfactual_v001`），再填 Oa 和 Ob 的 episode、帧号。不预先筛选成功片段；论文可用保留数据或独立录制，并记录取样规则。
+- NPZ 输入：两份服务器上的无 pickle 数值观察，包含 `left_eye`、`left_wrist`、`right_wrist`（各 HWC、360×640×3、uint8 RGB）、同一时刻 `qpos`（18/23 维 BPX 模型坐标，不是电机原始值）。仅有 MP4、试次评分 H5 或动作数组不够；不要拿未同步状态或全零替代。
+- 完成后提供统一色标叠图、换指令后的左右臂关节距离与夹爪差、原始头部 RGB、`fig4_arrays.npz`（动作 `[2,2,2,H,18]`＋热图 `[2,2,2,16,16]`，顺序模型/布局/指令）及 `fig4.json`。权重顺序加载，不启动服务器或机器人。它是单对布局的描述性可视化；热区和动作分叉不等于抓对，应结合目标位置与多次真机成功率。
+
 ### 归一化进度与启动诊断
 
 `Downloading data: 80/80`、`Generating train split: ... examples` 是 LeRobot/Hugging Face 初始化数据/缓存的日志，**不是归一化完成**，也不是本项目的训练/验证留出划分。Studio 只把 `Computing stats: ...` 计入归一化进度；保存文件并成功退出前最多显示99.9%，最终以任务`succeeded`和对应`norm_stats.json`为准。

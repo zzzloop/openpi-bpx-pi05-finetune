@@ -19,6 +19,8 @@ def parse_progress_line(
     clean = _ANSI.sub("", line).replace("\r", "").strip()
     if not clean:
         return None
+    if job_kind == "counterfactual_probe":
+        return {"kind": "phase", "phase": clean.removeprefix("[FIG4] ")} if clean.startswith("[FIG4] ") else None
     if job_kind == "episode_replay":
         if not clean.startswith("[BPX REPLAY] "):
             return None

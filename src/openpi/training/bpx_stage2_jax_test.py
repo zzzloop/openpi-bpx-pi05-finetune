@@ -81,6 +81,13 @@ def test_probe_scan_matches_legacy_forward_and_is_differentiable(monkeypatch):
     for a, b in zip(legacy, outputs, strict=True):
         np.testing.assert_array_equal(a, b)
     assert attention.shape == (4, 4)
+    # Diagnostic prefix-only probe should match the original full probe exactly
+    # up to floating-point arithmetic when text/image queries cannot see actions.
+    causal = mask.at[:, :8, 8:].set(False)
+    _, _, full = llm.apply(variables, [prefix, suffix], positions, causal, adarms, attention_probe=probe)
+    _, _, prefix_only = llm.apply(variables, [prefix, None], positions[:, :8], causal[:, :8, :8],
+                                  attention_probe=probe)
+    np.testing.assert_allclose(prefix_only, full, rtol=1e-5, atol=1e-6)
 
     def objective(params):
         _, _, attention = llm.apply({"params": params}, [prefix, suffix], positions, mask, adarms,

@@ -24,6 +24,7 @@ from pydantic import Field
 import uvicorn
 
 from openpi.bpx_studio.commands import build_audit
+from openpi.bpx_studio.commands import build_counterfactual_probe
 from openpi.bpx_studio.commands import build_episode_replay
 from openpi.bpx_studio.commands import build_hdf5_export
 from openpi.bpx_studio.commands import build_normalize
@@ -34,6 +35,7 @@ from openpi.bpx_studio.commands import build_validation_split
 from openpi.bpx_studio.commands import build_probe_suite
 from openpi.bpx_studio.jobs import JobManager
 from openpi.bpx_studio.config_profile import read_config_binding
+from openpi.bpx_studio.counterfactual_probe import FIGURE_FILES
 from openpi.bpx_studio.episode_replay import REPLAY_FILES, resolve_source
 from openpi.bpx_studio.status_probe import CachedProbe
 from openpi.bpx_studio.spike_viewer import load_spike_trace
@@ -158,6 +160,23 @@ class EpisodeReplayRequest(DataEnvironment):
     dataset_root: str = ""
     episode: int = Field(ge=0)
     stride: int = Field(default=15, ge=1, le=30)
+    cuda_devices: str = "2,3"
+    memory_fraction: float = Field(default=0.96, ge=0.1, le=1.0)
+
+
+class CounterfactualProbeRequest(DataEnvironment):
+    checkpoint_root: str = ""
+    naive: str
+    qdfm: str
+    l1: str
+    l2: str
+    dataset: str = ""
+    oa_episode: int | None = Field(default=None, ge=0)
+    ob_episode: int | None = Field(default=None, ge=0)
+    oa_frame: int = Field(default=0, ge=0)
+    ob_frame: int = Field(default=0, ge=0)
+    oa_npz: str = ""
+    ob_npz: str = ""
     cuda_devices: str = "2,3"
     memory_fraction: float = Field(default=0.96, ge=0.1, le=1.0)
 
@@ -362,6 +381,7 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
     new_checkpoint_root = pathlib.Path(paths["checkpoint_root"]).resolve()
     legacy_checkpoint_root = pathlib.Path(paths["legacy_checkpoint_root"]).resolve()
     replay_root = (state_dir / "episode_replays").resolve()
+    fig4_root = (state_dir / "counterfactual_probes").resolve()
 
     def start(kind: str, builder):
         try:
@@ -561,6 +581,19 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
             raise HTTPException(status_code=404, detail=str(error)) from error
         return FileResponse(path, media_type=REPLAY_FILES[filename])
 
+    @app.get("/api/jobs/{job_id}/fig4/{filename}")
+    def job_fig4_file(job_id: str, filename: str):
+        if filename not in FIGURE_FILES:
+            raise HTTPException(status_code=404, detail="不是可下载的 Fig. 4 文件")
+        try:
+            directory = manager.counterfactual_probe_directory(job_id)
+            path = directory / filename
+            if directory.parent != fig4_root or path.resolve() != path or not path.is_file():
+                raise ValueError("未找到 Fig. 4 文件")
+        except (OSError, KeyError, ValueError, IndexError) as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        return FileResponse(path, media_type=FIGURE_FILES[filename])
+
     @app.post("/api/jobs/selection-suite")
     def start_probe_suite(request: ProbeSuiteRequest):
         return start("selection_suite", lambda: build_probe_suite(project_root, request.model_dump()))
@@ -609,6 +642,21 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
             )
 
         return start("episode_replay", build)
+
+    @app.post("/api/jobs/counterfactual-probe")
+    def start_counterfactual_probe(request: CounterfactualProbeRequest):
+        def build():
+            records = {row["path"]: row["config_name"] for row in checkpoints(request.checkpoint_root)}
+            expected = {"naive": bpx_counterfactual.BASE_CONFIG, "qdfm": bpx_counterfactual.QUAD_DIFF_CONFIG}
+            values = request.model_dump()
+            for key, config_name in expected.items():
+                path = str(pathlib.Path(values[key]).expanduser().resolve())
+                if records.get(path) != config_name:
+                    raise ValueError(f"请从已扫描模型中选择 {key}（{config_name}）")
+                values[key] = path
+            return build_counterfactual_probe(project_root, values, fig4_root / uuid4().hex)
+
+        return start("counterfactual_probe", build)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel(job_id: str):

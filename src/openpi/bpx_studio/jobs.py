@@ -226,6 +226,13 @@ class JobManager:
         episode = int(argv[argv.index("--episode-indices") + 1])
         return output / f"episode_{episode:06d}"
 
+    def counterfactual_probe_directory(self, job_id: str) -> pathlib.Path:
+        record = self.get(job_id)
+        if record["kind"] != "counterfactual_probe" or record["status"] != "succeeded":
+            raise ValueError("该任务没有已完成的 Fig. 4 图表")
+        argv = json.loads(pathlib.Path(record["log_path"]).with_name("spec.json").read_text(encoding="utf-8"))["argv"]
+        return pathlib.Path(argv[argv.index("--output") + 1])
+
     def _start_watcher(self, job_id: str) -> None:
         threading.Thread(target=self._watch, args=(job_id,), daemon=True, name=f"bpx-job-{job_id}").start()
 

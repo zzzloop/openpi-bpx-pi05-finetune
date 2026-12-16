@@ -638,6 +638,7 @@ $("stopServe").onclick = async () => {
 
 let replayListKey = "";
 let shownReplay = null;
+let shownFig4 = null;
 function replaySourceInputs() {
   return {
     checkpoint_dir: value("serveCheckpoint"), checkpoint_root: value("checkpointRoot"),
@@ -709,6 +710,68 @@ async function showEpisodeReplay(job) {
     $("episodeReplayCsv").href = url + "trajectory.csv";
     $("episodeReplayJson").href = url + "metrics.json";
     shownReplay = job.id;
+  }
+  section.hidden = false;
+}
+
+function fillFig4Checkpoints() {
+  for (const [id, config] of [["fig4Naive", "pi05_bpx_cf_naive_full"], ["fig4Qdfm", "pi05_bpx_cf_ours"]]) {
+    const select = $(id), old = select.value;
+    const rows = checkpointRecords.filter((row) => row.config_name === config);
+    select.replaceChildren(new Option(rows.length ? "请选择 checkpoint" : "未扫描到此组模型", ""),
+      ...rows.map((row) => new Option(`${row.experiment_name} / step ${row.step}`, row.path)));
+    if (rows.some((row) => row.path === old)) select.value = old;
+  }
+}
+
+function fig4SourceChanged() {
+  const dataset = value("fig4Source") === "dataset";
+  $("fig4DatasetFields").hidden = !dataset;
+  $("fig4NpzFields").hidden = dataset;
+  $("fig4DatasetFields").style.display = dataset ? "" : "none";
+  $("fig4NpzFields").style.display = dataset ? "none" : "";
+  for (const id of ["fig4Dataset", "fig4OaEpisode", "fig4ObEpisode", "fig4OaFrame", "fig4ObFrame"]) $(id).required = dataset;
+  for (const id of ["fig4OaNpz", "fig4ObNpz"]) $(id).required = !dataset;
+}
+$("fig4Source").onchange = fig4SourceChanged;
+fig4SourceChanged();
+$("fig4Form").onsubmit = async (event) => {
+  event.preventDefault();
+  $("startFig4").disabled = true;
+  const input = value("fig4Source") === "dataset"
+    ? {dataset: value("fig4Dataset"), oa_episode: num("fig4OaEpisode"), ob_episode: num("fig4ObEpisode"),
+      oa_frame: num("fig4OaFrame"), ob_frame: num("fig4ObFrame")}
+    : {oa_npz: value("fig4OaNpz"), ob_npz: value("fig4ObNpz")};
+  try {
+    await start("/api/jobs/counterfactual-probe", {
+      ...dataEnvironment(), ...input, checkpoint_root: value("checkpointRoot"),
+      naive: value("fig4Naive"), qdfm: value("fig4Qdfm"), l1: value("fig4L1"), l2: value("fig4L2"),
+      cuda_devices: value("serveCudaDevices"), memory_fraction: num("serveMemoryFraction"),
+    });
+  } finally {
+    $("startFig4").disabled = false;
+  }
+};
+
+async function showFig4(job) {
+  const section = $("fig4Results");
+  if (job.kind !== "counterfactual_probe" || job.status !== "succeeded") {
+    section.hidden = true;
+    return;
+  }
+  if (shownFig4 !== job.id) {
+    section.hidden = true;
+    const url = `/api/jobs/${job.id}/fig4/`;
+    const report = await api(url + "fig4.json");
+    if (selectedJob !== job.id) return;
+    $("fig4Prompts").textContent = `L1: ${report.prompts[0]} · L2: ${report.prompts[1]}`;
+    $("fig4Attention").src = $("fig4AttentionLink").href = url + "attention.png";
+    $("fig4Actions").src = $("fig4ActionsLink").href = url + "action_forks.png";
+    $("fig4Arrays").href = url + "fig4_arrays.npz";
+    $("fig4Json").href = url + "fig4.json";
+    $("fig4OaOriginal").href = url + "Oa_left_eye.png";
+    $("fig4ObOriginal").href = url + "Ob_left_eye.png";
+    shownFig4 = job.id;
   }
   section.hidden = false;
 }
@@ -841,6 +904,7 @@ async function show(job) {
   $("cancelJob").hidden = !["queued", "running", "cancelling"].includes(job.status);
   try {
     await showEpisodeReplay(job);
+    await showFig4(job);
     $("jobLog").textContent = (await api(`/api/jobs/${job.id}/log`)).text || "日志尚未产生";
     const metrics = await api(`/api/jobs/${job.id}/metrics`);
     selectedMetrics = metrics;
@@ -950,6 +1014,7 @@ function applyCheckpointConfig() {
 async function loadCheckpoints(preferred) {
   try {
     checkpointRecords = await api(`/api/checkpoints?checkpoint_root=${encodeURIComponent(value("checkpointRoot"))}`);
+    fillFig4Checkpoints();
     const select = $("serveCheckpoint");
     select.replaceChildren(...(checkpointRecords.length
       ? checkpointRecords.map((item) => new Option(
@@ -965,6 +1030,7 @@ async function loadCheckpoints(preferred) {
     $("startZeroStateServe").disabled = !select.value;
   } catch (error) {
     checkpointRecords = [];
+    fillFig4Checkpoints();
     $("serveCheckpoint").innerHTML = "<option value=''>扫描失败，请点击刷新重试</option>";
     $("startServe").disabled = true;
     $("startZeroStateServe").disabled = true;
