@@ -242,20 +242,17 @@ def test_replay_dashboard_and_norm_dataset_binding(replay_dataset, tmp_path, mon
         assert train.total_units == 4
         assert train.env["HF_LEROBOT_HOME"] == norm.env["HF_LEROBOT_HOME"] == str(root.parent)
         two_gpu = dict(values, cuda_devices="2,3", fsdp_devices=2)
-        if cf.CONFIGS[recipe] in cf.QUAD_LOSS_MODES:
-            with pytest.raises(ValueError, match=r"GPU 0,1,2,3 / FSDP=4"):
-                commands.build_train(two_gpu)
-        else:
-            preflight = commands.build_train(two_gpu)
-            assert preflight.argv == tuple("--fsdp-devices=2" if arg == "--fsdp-devices=4" else arg
-                                           for arg in train.argv)
-            assert preflight.env == dict(train.env, CUDA_VISIBLE_DEVICES="2,3")
-            assert preflight.total_units == 4
-            full = commands.build_train(dict(two_gpu, stage2_smoke_test=False))
-            assert "--batch-size=4" in full.argv and "--fsdp-devices=2" in full.argv
-            assert full.total_units == options["num_train_steps"]
+        for smoke in (True, False):
+            four = commands.build_train(dict(values, stage2_smoke_test=smoke))
+            two = commands.build_train(dict(two_gpu, stage2_smoke_test=smoke))
+            assert two.argv == tuple("--fsdp-devices=2" if arg == "--fsdp-devices=4" else arg for arg in four.argv)
+            assert "--batch-size=4" in two.argv
+            assert two.env == dict(four.env, CUDA_VISIBLE_DEVICES="2,3")
+            assert two.total_units == four.total_units == (4 if smoke else values["num_train_steps"])
         with pytest.raises(ValueError, match="global BS=4"):
             commands.build_train(dict(two_gpu, batch_size=2))
+        with pytest.raises(ValueError, match=r"GPU 2,3 / FSDP=2"):
+            commands.build_train(dict(two_gpu, cuda_devices="1,3"))
     monkeypatch.setitem(sys.modules, "lerobot.common.datasets.lerobot_dataset",
                         SimpleNamespace(HF_LEROBOT_HOME=root.parent))
     from dataclasses import dataclass
@@ -277,12 +274,8 @@ def test_replay_dashboard_and_norm_dataset_binding(replay_dataset, tmp_path, mon
 @pytest.mark.parametrize("recipe", cf.CONFIGS)
 def test_training_topology_shared_with_cli(recipe):
     cf.validate_training_topology(recipe, batch_size=4, fsdp_devices=4, gpu_count=4)
-    if cf.CONFIGS[recipe] in cf.QUAD_LOSS_MODES:
-        with pytest.raises(ValueError, match="four GPUs"):
-            cf.validate_training_topology(recipe, batch_size=4, fsdp_devices=2, gpu_count=2)
-    else:
-        cf.validate_training_topology(recipe, batch_size=4, fsdp_devices=2, gpu_count=2)
-    for batch_size, fsdp, count in ((2, 2, 2), (4, 4, 2), (4, 2, 4), (4, 1, 1)):
+    cf.validate_training_topology(recipe, batch_size=4, fsdp_devices=2, gpu_count=2)
+    for batch_size, fsdp, count in ((2, 2, 2), (4, 4, 2), (4, 2, 4), (4, 1, 1), (4, 3, 3)):
         with pytest.raises(ValueError, match="global BS=4"):
             cf.validate_training_topology(recipe, batch_size=batch_size, fsdp_devices=fsdp, gpu_count=count)
 

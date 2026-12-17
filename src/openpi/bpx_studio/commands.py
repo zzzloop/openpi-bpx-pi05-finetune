@@ -246,9 +246,7 @@ def build_train(values: Mapping[str, object]) -> CommandSpec:
             if set(device_ids) != expected:
                 raise ValueError("Invalid Stage-2 CUDA device IDs")
         except ValueError as error:
-            topology = ("GPU 0,1,2,3 / FSDP=4" if bpx_counterfactual.CONFIGS[config] in bpx_counterfactual.QUAD_LOSS_MODES
-                        else "GPU 2,3 / FSDP=2 或 GPU 0,1,2,3 / FSDP=4")
-            raise ValueError(f"第二阶段要求 global BS=4；本组使用 {topology}") from error
+            raise ValueError("第二阶段要求 global BS=4；使用 GPU 2,3 / FSDP=2 或 GPU 0,1,2,3 / FSDP=4") from error
         split = _require_stage2_split(values)
         raw_quad = str(values.get("counterfactual_manifest", "")).strip()
         if not raw_quad:

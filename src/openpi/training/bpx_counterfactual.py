@@ -44,10 +44,10 @@ INITIAL_CHECKPOINT = (
 def validate_training_topology(config_name: str, *, batch_size: int, fsdp_devices: int, gpu_count: int) -> None:
     """Keep the four-sample batch contract independent of the number of GPUs."""
     method = CONFIGS[config_name]
-    allowed_counts = (4,) if method in QUAD_LOSS_MODES else (2, 4)
-    if batch_size != 4 or gpu_count not in allowed_counts or fsdp_devices != gpu_count:
-        allowed = "four" if method in QUAD_LOSS_MODES else "two or four"
-        raise ValueError(f"BPX Stage-2 {method} requires global BS=4, {allowed} GPUs, and FSDP equal to GPU count")
+    if batch_size != 4 or gpu_count not in (2, 4) or fsdp_devices != gpu_count:
+        raise ValueError(
+            f"BPX Stage-2 {method} requires global BS=4, two or four GPUs, and FSDP equal to GPU count"
+        )
 
 
 def validate_birch_ablation(config_name, *, steps, protocol, initial_checkpoint):

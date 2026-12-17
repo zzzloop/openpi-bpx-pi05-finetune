@@ -1089,7 +1089,7 @@ $("trainingRecipe").addEventListener("change", async () => {
       ["selectionSuite", "probeOutput", "trainMode", "initCheckpoint"].forEach((id) => { $(id).value = values[id]; });
     }
     if (birch) {
-      for (const id of ["cudaDevices", "batchSize", "fsdpDevices"]) $(id).value = values[id];
+      $("batchSize").value = values.batchSize;
       $("trainSteps").value = String(studioConfig.birch_ablation_steps || 50000);
     }
     migrateCheckpointDefault();
