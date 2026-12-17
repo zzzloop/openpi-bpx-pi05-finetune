@@ -80,7 +80,12 @@
             <option value="pi05_bpx_cf_policy_cfg">第 2 组 · 语言 dropout 15% / 推理 CFG</option>
             <option value="pi05_bpx_cf_partial_ft">第 3 组 · 冻结 VLM / 全训动作专家</option>
             <option value="pi05_bpx_cf_ours">第 4 组 · QDFM / 反事实四元组差分流匹配</option>
-          </select><small>全局 BS 保持 4。第 1–3 组可用 GPU 2,3 / FSDP 2 或四卡；第 4 组用 GPU 0–3 / FSDP 4。</small></label>
+            <optgroup label="Birch · 核心模块消融">
+              <option value="pi05_bpx_cf_no_cad">ccfa_no_cad · 去掉 CAD</option>
+              <option value="pi05_bpx_cf_no_qdfm">ccfa_no_qdfm · 去掉差分流损失</option>
+              <option value="pi05_bpx_cf_ind_noise">ccfa_ind_noise · 角色独立噪声</option>
+            </optgroup>
+          </select><small>全局 BS 保持 4。第 1–3 组可用 GPU 2,3 / FSDP 2 或四卡；第 4 组与 Birch 三组消融用 GPU 0–3 / FSDP 4。</small></label>
           <label class="wide" id="quadManifestField" hidden>四元组 Manifest<input id="quadManifest" /><small>按角色映射 episode、阶段帧区间和已复核注意力边。四组共享该文件、验证划分和归一化。</small></label>
         </div>
         <details class="validation-setup" open><summary>训练 / 验证对比与过拟合观察</summary><p>新实验建议先生成完整 episode 分组划分，再重新计算训练部分的归一化。已有模型看过的数据不能充当独立验证集。验证只做前向计算，不自动停训。</p><div class="grid three">
@@ -113,11 +118,11 @@
         <div class="buttons"><button id="loadReplayEpisodes" type="button">加载轨迹列表</button><button id="startEpisodeReplay" class="primary" type="button" disabled>绘制动作轨迹</button></div>
       </details>
       <details class="config-note"><summary><strong>Fig. 4 · 反事实注意力与动作分叉</strong></summary>
-        <p>选 Naive 和 QDFM checkpoint。同一布局使用同一时刻的三路图像和状态，只换 L1/L2。沿用上方 GPU 设置；只做离线前向。</p>
+        <p>选 Naive 和完整 QDFM 或任一 Birch 消融 checkpoint。同一布局固定三路图像和状态，只换 L1/L2。沿用上方 GPU，只做离线前向。</p>
         <form id="fig4Form">
           <div class="grid three">
             <label>Naive checkpoint<select id="fig4Naive" required></select></label>
-            <label>QDFM checkpoint<select id="fig4Qdfm" required></select></label>
+            <label>QDFM / Birch 消融 checkpoint<select id="fig4Qdfm" required></select></label>
             <label>观测来源<select id="fig4Source"><option value="dataset">LeRobot 两个 Episode</option><option value="npz">两份完整观察 NPZ</option></select></label>
             <label>指令 L1<input id="fig4L1" required maxlength="256" /></label>
             <label>指令 L2<input id="fig4L2" required maxlength="256" /></label>

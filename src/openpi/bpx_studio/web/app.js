@@ -715,11 +715,12 @@ async function showEpisodeReplay(job) {
 }
 
 function fillFig4Checkpoints() {
-  for (const [id, config] of [["fig4Naive", "pi05_bpx_cf_naive_full"], ["fig4Qdfm", "pi05_bpx_cf_ours"]]) {
+  const ablations = studioConfig.birch_ablation_configs || [];
+  for (const [id, configs] of [["fig4Naive", ["pi05_bpx_cf_naive_full"]], ["fig4Qdfm", ["pi05_bpx_cf_ours", ...ablations]]]) {
     const select = $(id), old = select.value;
-    const rows = checkpointRecords.filter((row) => row.config_name === config);
+    const rows = checkpointRecords.filter((row) => configs.includes(row.config_name));
     select.replaceChildren(new Option(rows.length ? "请选择 checkpoint" : "未扫描到此组模型", ""),
-      ...rows.map((row) => new Option(`${row.experiment_name} / step ${row.step}`, row.path)));
+      ...rows.map((row) => new Option(`${row.config_name} · ${row.experiment_name} / step ${row.step}`, row.path)));
     if (rows.some((row) => row.path === old)) select.value = old;
   }
 }
@@ -891,11 +892,11 @@ async function show(job) {
   $("metricLoss").textContent = fmt(job.metrics?.loss);
   const quadDiff = Number.isFinite(job.metrics?.nc_dfm_loss);
   const cfg = Number.isFinite(job.metrics?.language_drop_rate);
-  $("metricLossLabel").textContent = quadDiff ? "QDFM 总损失" : "LOSS";
-  $("lossViewLabel").textContent = quadDiff ? "QDFM 总损失曲线" : "训练曲线";
+  $("metricLossLabel").textContent = quadDiff ? "四元组总损失" : "LOSS";
+  $("lossViewLabel").textContent = quadDiff ? "四元组总损失曲线" : "训练曲线";
   $("stage2Metrics").hidden = !quadDiff && !cfg;
   $("stage2Metrics").textContent = quadDiff
-    ? `QDFM：CFM ${fmt(job.metrics.cfm_loss)} · NC-DFM ${fmt(job.metrics.nc_dfm_loss)} · Attention semantic ${fmt(job.metrics.attn_sem_loss)} · Attention swap ${fmt(job.metrics.attn_swap_loss)}。上方训练 Loss 是加权总损失；下方独立验证对比仍用同一 CFM 口径。`
+    ? `CFM ${fmt(job.metrics.cfm_loss)} · 差分流 ${fmt(job.metrics.nc_dfm_loss)} · CAD semantic ${fmt(job.metrics.attn_sem_loss)} · CAD swap ${fmt(job.metrics.attn_swap_loss)}。关闭的项为 0；下方验证仍用同一 CFM 口径。`
     : cfg ? `CFG：最近记录区间实际语言 dropout ${(100 * job.metrics.language_drop_rate).toFixed(1)}%；训练目标概率 15%，验证 Loss 使用完整任务文本。` : "";
   $("metricGrad").textContent = fmt(job.metrics?.grad_norm);
   $("metricLr").textContent = fmt(job.metrics?.learning_rate);
@@ -1074,6 +1075,7 @@ $("trainingRecipe").addEventListener("change", async () => {
     $("probeCaseSpec").value = "";
   }
   if (target) {
+    const birch = (studioConfig.birch_ablation_configs || []).includes(target);
     const values = {
       cudaDevices: "0,1,2,3", batchSize: "4", fsdpDevices: "4", trainSteps: "10000", saveInterval: "1000",
       trainMode: "overwrite", selectionSuite: "", checkpointLimit: "3",
@@ -1085,6 +1087,10 @@ $("trainingRecipe").addEventListener("change", async () => {
       Object.entries(values).forEach(([id, val]) => { $(id).value = val; });
     } else {
       ["selectionSuite", "probeOutput", "trainMode", "initCheckpoint"].forEach((id) => { $(id).value = values[id]; });
+    }
+    if (birch) {
+      for (const id of ["cudaDevices", "batchSize", "fsdpDevices"]) $(id).value = values[id];
+      $("trainSteps").value = String(studioConfig.birch_ablation_steps || 50000);
     }
     migrateCheckpointDefault();
     $("trainConfig").value = target;

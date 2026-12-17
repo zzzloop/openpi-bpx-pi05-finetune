@@ -61,6 +61,9 @@ BPX_CONFIG_PURPOSES = {
         f"第二阶段 · 组4：{bpx_counterfactual.QUAD_DIFF_NAME}（反事实四元组差分流匹配），"
         "对齐四元组共享噪声与时间，CFM + NC-DFM + 注意力监督。"
     ),
+    "pi05_bpx_cf_no_cad": "Birch 消融 · 无 CAD：共享噪声和时间，FM + 差分流损失。",
+    "pi05_bpx_cf_no_qdfm": "Birch 消融 · 无 QDFM：共享噪声和时间，FM + CAD 注意力监督。",
+    "pi05_bpx_cf_ind_noise": "Birch 消融 · 独立噪声：四角色独立噪声，共享时间，保留 DFM 和 CAD。",
 }
 
 
@@ -407,6 +410,8 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
             "default_config_name": DEFAULT_CONFIG_NAME,
             "known_config_names": list(BPX_CONFIG_PURPOSES),
             "stage2_configs": bpx_counterfactual.CONFIGS,
+            "birch_ablation_configs": list(bpx_counterfactual.BIRCH_ABLATION_CONFIGS),
+            "birch_ablation_steps": bpx_counterfactual.BIRCH_ABLATION_STEPS,
             "stage2_initial_checkpoint": str(legacy_checkpoint_root / bpx_counterfactual.INITIAL_CHECKPOINT),
             "stage2_report_root": str(data_root / "reports/bpx_v1_counterfactual_v001"),
             "default_experiment_name": _next_experiment(new_checkpoint_root, DEFAULT_CONFIG_NAME),
@@ -647,13 +652,15 @@ def create_app(*, state_dir: pathlib.Path, project_root: pathlib.Path, data_root
     def start_counterfactual_probe(request: CounterfactualProbeRequest):
         def build():
             records = {row["path"]: row["config_name"] for row in checkpoints(request.checkpoint_root)}
-            expected = {"naive": bpx_counterfactual.BASE_CONFIG, "qdfm": bpx_counterfactual.QUAD_DIFF_CONFIG}
             values = request.model_dump()
-            for key, config_name in expected.items():
+            allowed = {"naive": {bpx_counterfactual.BASE_CONFIG},
+                       "qdfm": {bpx_counterfactual.QUAD_DIFF_CONFIG, *bpx_counterfactual.BIRCH_ABLATION_CONFIGS}}
+            for key, configs in allowed.items():
                 path = str(pathlib.Path(values[key]).expanduser().resolve())
-                if records.get(path) != config_name:
-                    raise ValueError(f"请从已扫描模型中选择 {key}（{config_name}）")
+                if records.get(path) not in configs:
+                    raise ValueError(f"请从已扫描模型中选择与 {key} 匹配的 checkpoint")
                 values[key] = path
+            values["qdfm_config"] = records[values["qdfm"]]
             return build_counterfactual_probe(project_root, values, fig4_root / uuid4().hex)
 
         return start("counterfactual_probe", build)

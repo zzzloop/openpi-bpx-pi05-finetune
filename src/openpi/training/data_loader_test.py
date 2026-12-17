@@ -140,9 +140,13 @@ def test_stage2_loader_builds_and_collates_recipe_tokens(recipe, monkeypatch):
     if mode == "policy_cfg":
         assert ordinary.keys() == aligned.keys() == {"null_prompt", "null_prompt_mask"}
         np.testing.assert_array_equal(ordinary["null_prompt"], np.zeros((4, 2)))
-    elif mode == "ccfa_ours":
+    elif mode in cf.CAD_MODES:
         assert ordinary.keys() == {"task_token_mask"}
         assert aligned.keys() == {"task_token_mask", "attention_edges"}
+        np.testing.assert_array_equal(aligned["attention_edges"], np.tile(quad.attention, (4, 1)))
+    elif mode in cf.QUAD_LOSS_MODES:
+        assert ordinary == {}
+        assert aligned.keys() == {"attention_edges"}
         np.testing.assert_array_equal(aligned["attention_edges"], np.tile(quad.attention, (4, 1)))
     else:
         assert ordinary == aligned == {}

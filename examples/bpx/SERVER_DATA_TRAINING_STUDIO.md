@@ -91,6 +91,14 @@ python scripts/verify_bpx_studio.py
 
 任务复用 π₀.₅ 推理的 Config、checkpoint 内的归一化资产和普通语言输入，固定噪声种子 42；按所选间隔从示教画面及状态重新预测，不读取真实机器人。图表和 CSV 保留示教、原始预测、同批预测的曲率平滑；另附三路相机预览和指标 JSON。原始训练评估和在线推理设置均不变，回放不模拟工控机换块或闭环。训练或在线服务占用同一工作台时，等待任务结束再开回放。需要该环境已有的本地 Pi05 tokenizer 缓存。结果保存在工作台状态目录的 `episode_replays/`，任务历史可以重新打开。
 
+### Birch：三组核心消融
+
+在「05 · 模型训练 → 训练流程 → Birch · 核心模块消融」选 `ccfa_no_cad`、`ccfa_no_qdfm` 或 `ccfa_ind_noise`。对应 Config 为 `pi05_bpx_cf_no_cad`、`pi05_bpx_cf_no_qdfm`、`pi05_bpx_cf_ind_noise`。均使用 Birch 原来的 `replay15_v003` 数据、四元组 Manifest、验证划分与训练部分归一化；分别新建实验，使用同一 Stage-1 优选 18000 权重、50000 更新、全局 BS=4、H=30、GPU 0/1/2/3 与 FSDP=4。默认全参数微调，不使用 GradScale。先逐个执行「GPU 预检」，确认四次更新和 held-out CFM 均通过，再开正式训练。不能拿旧的 Stage-1 优化器状态继续。
+
+普通批次继续只算 FM。四元组批次：`ccfa_no_cad` 关闭所有注意力监督；`ccfa_no_qdfm` 只关闭差分流项；`ccfa_ind_noise` 独立采样四角色的噪声但仍共享时间与增强，保留注意力，且差分目标包含 `eps_i - eps_j`（即用 `v+A-eps` 计算残差）。不把独立噪声硬塞进原来的零噪声差目标。
+
+保留各实验的 `monitoring/stage2_protocol.json`、`monitoring/validation.jsonl`、`monitoring/validation_split.json` 与实际使用的 checkpoint。三组与完整方法比较时，使用一条事先确定的 checkpoint 选择规则（例如都用最后一次更新的权重），同一组前提下再做 Task 3 真机试次。Fig. 4 的右侧模型下拉框可以选三个消融权重，复用同样的 Task 2/3 观测、指令、种子和图表设置。
+
 ### Fig. 4：Naive/QDFM 反事实注意力
 
 在「06 · 模型推理」展开「Fig. 4 · 反事实注意力与动作分叉」。选择匹配的 `pi05_bpx_cf_naive_full` 和 `pi05_bpx_cf_ours` 权重，填两条英文指令。请从 Oa、Ob 各选一条轨迹的同一阶段（建议开始伸手前，默认第 0 帧；若全片开头是长等待，先按视频确定目标可见的帧）。每个布局实际只读取一帧，固定三路图像和状态，程序替换语言；两组共享噪声和归一化。禁止用八次执行各自的画面拼成同观测反事实。

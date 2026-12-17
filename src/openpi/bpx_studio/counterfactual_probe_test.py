@@ -56,7 +56,8 @@ def test_fig4_route_matches_checkpoint_roles_and_serves_only_expected_files(tmp_
 
     root = tmp_path / "weights"
     checkpoints = []
-    for config in (probe.BASE_CONFIG, probe.QUAD_DIFF_CONFIG):
+    ablation_config = "pi05_bpx_cf_no_cad"
+    for config in (probe.BASE_CONFIG, probe.QUAD_DIFF_CONFIG, ablation_config):
         cp = root / config / "run" / "100"
         (cp / "params").mkdir(parents=True)
         (cp / "assets").mkdir()
@@ -79,6 +80,10 @@ def test_fig4_route_matches_checkpoint_roles_and_serves_only_expected_files(tmp_
         result = response.json()
         assert result["kind"] == "counterfactual_probe" and "--port" not in result["cmd"]
         assert "--l2=Pick white." in result["cmd"] and result["cmd"][result["cmd"].index("--oa-frame") + 1] == "3"
+        ablation = client.post("/api/jobs/counterfactual-probe", json={**values, "qdfm": checkpoints[2]})
+        assert ablation.status_code == 200, ablation.text
+        command = ablation.json()["cmd"]
+        assert command[command.index("--qdfm-config") + 1] == ablation_config
         assert client.post("/api/jobs/counterfactual-probe", json={**values, "qdfm": checkpoints[0]}).status_code == 422
         assert client.post("/api/jobs/counterfactual-probe", json={**values, "ob_episode": 4}).status_code == 422
         assert client.get("/api/jobs/valid/fig4/attention.png").content == b"png"

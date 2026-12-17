@@ -1343,6 +1343,8 @@ _CONFIGS = [
 _bpx_cf_base = next(config for config in _CONFIGS if config.name == _bpx_cf.BASE_CONFIG)
 _CONFIGS.extend(
     dataclasses.replace(_bpx_cf_base, name=name,
+                        num_train_steps=(_bpx_cf.BIRCH_ABLATION_STEPS if name in _bpx_cf.BIRCH_ABLATION_CONFIGS
+                                         else _bpx_cf_base.num_train_steps),
                         freeze_filter=_bpx_cf.is_vlm_parameter if method == "partial_ft" else nnx.Nothing())
     for name, method in _bpx_cf.CONFIGS.items() if name != _bpx_cf.BASE_CONFIG
 )

@@ -217,13 +217,19 @@ class Pi0(_model.BaseModel):
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
-    def counterfactual_velocity(self, rng, observation, noisy_actions, time, task_token_mask):
+    def counterfactual_velocity(self, rng, observation, noisy_actions, time, task_token_mask, *, collect_attention=True):
         """Joint flow and differentiable text-to-left-eye attention for the opt-in CCFA loss."""
         observation = _model.preprocess_observation(rng, observation, train=True, shared_augmentation=True)
         prefix, prefix_mask, prefix_ar = self.embed_prefix(observation)
         suffix, suffix_mask, suffix_ar, condition = self.embed_suffix(observation, noisy_actions, time)
         mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar = jnp.concatenate([prefix_ar, suffix_ar], axis=0)
+        if not collect_attention:
+            (_, output), _ = self.PaliGemma.llm(
+                [prefix, suffix], mask=make_attn_mask(mask, ar), positions=jnp.cumsum(mask, axis=1) - 1,
+                adarms_cond=[None, condition],
+            )
+            return self.action_out_proj(output[:, -self.action_horizon:]), None
         patches = (prefix.shape[1] - task_token_mask.shape[1]) // len(observation.images)
         (_, output), _, attention = self.PaliGemma.llm(
             [prefix, suffix], mask=make_attn_mask(mask, ar), positions=jnp.cumsum(mask, axis=1) - 1,

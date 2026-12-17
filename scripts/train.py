@@ -270,7 +270,7 @@ def _stage2_protocol(config, initial_source):
     quad_path = pathlib.Path(config.counterfactual_manifest)
     split_path = pathlib.Path(config.validation_manifest)
     dataset = pathlib.Path(HF_LEROBOT_HOME) / config.data.repo_id
-    _bpx_cf.bound_quads(quad_path, dataset, split_path, require_attention=mode == "ccfa_ours")
+    _bpx_cf.bound_quads(quad_path, dataset, split_path, require_attention=mode in _bpx_cf.QUAD_LOSS_MODES)
     stats = config.assets_dirs / config.data.repo_id / "norm_stats.json"
     if not stats.is_file():
         raise ValueError(f"Compute shared Stage-2 TRAIN-ONLY normalization first: {stats}")
@@ -286,6 +286,14 @@ def _stage2_protocol(config, initial_source):
         "initial_checkpoint": str(initial_source) if initial_source else None,
     }
     path = config.checkpoint_dir / "monitoring/stage2_protocol.json"
+    if config.name in _bpx_cf.BIRCH_ABLATION_CONFIGS:
+        protocol["birch_ablation"] = {
+            "steps": config.num_train_steps, "num_workers": config.num_workers,
+            "lambda_dfm": 0.0 if mode == "ccfa_no_qdfm" else 1.0,
+            "lambda_cad": 0.0 if mode == "ccfa_no_cad" else 0.1,
+            "noise": "independent_per_role" if mode == "ccfa_ind_noise" else "shared_per_quad",
+            "time": "shared_per_quad", "full_finetuning": True, "gradscale": False,
+        }
     if config.resume:
         previous = json.loads(path.read_text(encoding="utf-8"))
         # Existing runs could only use FSDP=4 before two-GPU support.
@@ -296,6 +304,9 @@ def _stage2_protocol(config, initial_source):
         protocol["initial_checkpoint"] = previous["initial_checkpoint"]
         if previous != protocol:
             raise ValueError("Stage-2 resume settings differ from the saved experiment protocol")
+    _bpx_cf.validate_birch_ablation(config.name, steps=config.num_train_steps,
+                                   protocol=protocol["sampling_protocol"],
+                                   initial_checkpoint=protocol["initial_checkpoint"])
     return path, protocol
 
 
@@ -342,6 +353,13 @@ def _run_stage2_smoke(config, init_rng, train_rng, mesh, data_sharding, replicat
             raise FloatingPointError(f"Stage-2 preflight step {step} failed: nonfinite/zero update or changed frozen parameters")
         print(f"Step {step + 1}: loss={info['loss']:.6g}, grad_norm={info['grad_norm']:.6g}, "
               f"update_norm={info['update_norm']:.6g}", flush=True)
+        if aligned and config.name in _bpx_cf.BIRCH_ABLATION_CONFIGS:
+            mode = _bpx_cf.CONFIGS[config.name]
+            disabled = {"ccfa_no_cad": ("attn_sem_loss", "attn_swap_loss"), "ccfa_no_qdfm": ("nc_dfm_loss",)}
+            if any(float(info[key]) != 0 for key in disabled.get(mode, ())):
+                raise RuntimeError(f"Unexpected active auxiliary term in {mode}")
+            print("[BPX PREFLIGHT] " + " ".join(f"{key}={float(info[key]):.6g}" for key in (
+                "cfm_loss", "nc_dfm_loss", "attn_sem_loss", "attn_swap_loss")), flush=True)
     if int(state.step) != updates:
         raise RuntimeError("Stage-2 preflight did not execute both update paths")
     if config.selection_suite:
@@ -472,7 +490,8 @@ def main(config: _config.TrainConfig):
             visualization_interval=config.monitoring_visualization_interval,
             action_names=config.monitoring_action_names,
             composite_loss_title=(f"{_bpx_cf.QUAD_DIFF_NAME} total loss"
-                                  if config.name == _bpx_cf.QUAD_DIFF_CONFIG else None),
+                                  if config.name == _bpx_cf.QUAD_DIFF_CONFIG
+                                  else f"{stage2} total loss" if config.name in _bpx_cf.BIRCH_ABLATION_CONFIGS else None),
         )
         logging.info(f"Durable training monitoring enabled at {monitor.output_dir}")
     else:

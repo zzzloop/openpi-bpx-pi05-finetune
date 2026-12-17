@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from openpi.policies.bpx_constants import BPX_EFFECTIVE_DIM
-from openpi.training.bpx_counterfactual import SEMANTIC_EDGES, SPATIAL_EDGES, SWAP_EDGES
+from openpi.training.bpx_counterfactual import CAD_MODES, QUAD_LOSS_MODES, SEMANTIC_EDGES, SPATIAL_EDGES, SWAP_EDGES
 
 LANGUAGE_DROPOUT = 0.15
 DEFAULT_CFG_SCALE = 2.0
@@ -24,11 +24,17 @@ def language_dropout(rng, observation, extras):
     ), jnp.mean(drop)
 
 
-def difference_loss(velocity, actions, time):
+def difference_loss(velocity, actions, time, *, independent_noise=None):
     """Match pairwise conditional velocity differences to the demonstrated differences."""
     velocity = velocity[..., :BPX_EFFECTIVE_DIM].astype(jnp.float32)
     actions = actions[..., :BPX_EFFECTIVE_DIM].astype(jnp.float32)
     residual = velocity + actions  # shared noise cancels: v_i-v_j target is A_j-A_i.
+    if independent_noise is not None:
+        # Each role has v* = eps_r - A_r. Its noise survives the paired
+        # target difference; subtracting it puts the full target in the residual.
+        if independent_noise.shape[:-1] != velocity.shape[:-1] or independent_noise.shape[-1] < BPX_EFFECTIVE_DIM:
+            raise ValueError("Independent noise must carry the quad, horizon and action axes")
+        residual = residual - independent_noise[..., :BPX_EFFECTIVE_DIM].astype(jnp.float32)
 
     def pair_mean(edges):
         return jnp.mean(jnp.stack([jnp.mean(jnp.square(residual[i] - residual[j])) for i, j in edges]))
@@ -52,32 +58,42 @@ def attention_loss(raw, mask):
 
 
 def objective(model, rng, observation, actions, extras, mode, *, aligned):
-    """The auxiliary losses exist only on explicitly aligned Group-4 batches."""
-    if mode == "ccfa_ours" and aligned != ("attention_edges" in extras):
+    """Only aligned quads use auxiliary objectives; ordinary replay stays CFM."""
+    quad_mode = mode in QUAD_LOSS_MODES
+    if quad_mode and aligned != ("attention_edges" in extras):
         raise ValueError("Stage-2 sampler and optimizer disagree about whether the batch is an aligned quad")
-    if mode != "ccfa_ours" or not aligned:
+    if not quad_mode or not aligned:
         metrics = {}
         if mode == "policy_cfg":
             dropout_rng = jax.random.fold_in(rng, 0x434647)
             observation, metrics["language_drop_rate"] = language_dropout(dropout_rng, observation, extras)
         chunk = model.compute_loss(rng, observation, actions, train=True, shared_augmentation=aligned)
         cfm = jnp.mean(chunk)
-        if mode == "ccfa_ours":
+        if quad_mode:
             zero = jnp.zeros_like(cfm)
             metrics = {"cfm_loss": cfm, "nc_dfm_loss": zero, "attn_sem_loss": zero, "attn_swap_loss": zero}
         return chunk, cfm, metrics
 
     preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
-    noise = jax.random.normal(noise_rng, actions.shape[1:])
+    independent = mode == "ccfa_ind_noise"
+    noise = jax.random.normal(noise_rng, actions.shape if independent else actions.shape[1:])
     time = jax.random.beta(time_rng, 1.5, 1) * 0.999 + 0.001
     noisy = time * noise + (1 - time) * actions
-    velocity, attention = model.counterfactual_velocity(
-        preprocess_rng, observation, noisy, jnp.broadcast_to(time, (4,)), extras["task_token_mask"]
-    )
+    times = jnp.broadcast_to(time, (4,))
+    if mode in CAD_MODES:
+        velocity, attention = model.counterfactual_velocity(
+            preprocess_rng, observation, noisy, times, extras["task_token_mask"]
+        )
+    else:
+        velocity, attention = model.counterfactual_velocity(
+            preprocess_rng, observation, noisy, times, None, collect_attention=False
+        )
     chunk = jnp.mean(jnp.square(velocity.astype(jnp.float32) - (noise - actions)), axis=-1)
     cfm = jnp.mean(chunk)
-    nc = difference_loss(velocity, actions, time)
-    sem, swap = attention_loss(attention, extras["attention_edges"][0])
+    zero = jnp.zeros_like(cfm)
+    nc = (zero if mode == "ccfa_no_qdfm" else
+          difference_loss(velocity, actions, time, independent_noise=noise if independent else None))
+    sem, swap = attention_loss(attention, extras["attention_edges"][0]) if mode in CAD_MODES else (zero, zero)
     return chunk, cfm + LAMBDA_NC * nc + LAMBDA_ATTN * (sem + swap), {
         "cfm_loss": cfm, "nc_dfm_loss": nc, "attn_sem_loss": sem, "attn_swap_loss": swap,
     }

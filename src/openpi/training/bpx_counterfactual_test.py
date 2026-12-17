@@ -117,6 +117,10 @@ def test_train_and_norm_commands_are_opt_in(dataset, tmp_path):
     for config_name in cf.CONFIGS:
         binding = read_config_binding(project, config_name)
         assert binding.name == config_name and binding.data.repo_id == "bpx/bpx_v1_counterfactual_v001"
+        if config_name in cf.BIRCH_ABLATION_CONFIGS:
+            with pytest.raises(ValueError, match="Birch 消融"):
+                commands.build_train(dict(values, config_name=config_name))
+            continue
         spec = commands.build_train(dict(values, config_name=config_name))
         assert spec.env["CUDA_VISIBLE_DEVICES"] == "0,1,2,3"
         assert f"--counterfactual-manifest={quad}" in spec.argv and "--batch-size=4" in spec.argv
@@ -224,11 +228,21 @@ def test_replay_dashboard_and_norm_dataset_binding(replay_dataset, tmp_path, mon
                    init_checkpoint=str(params.parent), hf_lerobot_home=str(root.parent), stage2_smoke_test=True)
     for recipe in cf.CONFIGS:
         values = dict(options, config_name=recipe)
+        if recipe in cf.BIRCH_ABLATION_CONFIGS:
+            warm = tmp_path / cf.INITIAL_CHECKPOINT
+            (warm / "params").mkdir(parents=True, exist_ok=True)
+            values.update(num_train_steps=50_000, init_checkpoint=str(warm))
+            with pytest.raises(ValueError, match="50000"):
+                commands.build_train(dict(values, num_train_steps=49_999))
+            with pytest.raises(ValueError, match="18k"):
+                commands.build_train(dict(values, init_checkpoint=str(params.parent)))
+            full = commands.build_train(dict(values, stage2_smoke_test=False))
+            assert full.total_units == 50_000 and "--num-train-steps=50000" in full.argv
         train, norm = commands.build_train(values), commands.build_normalize(values)
         assert train.total_units == 4
         assert train.env["HF_LEROBOT_HOME"] == norm.env["HF_LEROBOT_HOME"] == str(root.parent)
         two_gpu = dict(values, cuda_devices="2,3", fsdp_devices=2)
-        if recipe == cf.QUAD_DIFF_CONFIG:
+        if cf.CONFIGS[recipe] in cf.QUAD_LOSS_MODES:
             with pytest.raises(ValueError, match=r"GPU 0,1,2,3 / FSDP=4"):
                 commands.build_train(two_gpu)
         else:
@@ -263,7 +277,7 @@ def test_replay_dashboard_and_norm_dataset_binding(replay_dataset, tmp_path, mon
 @pytest.mark.parametrize("recipe", cf.CONFIGS)
 def test_training_topology_shared_with_cli(recipe):
     cf.validate_training_topology(recipe, batch_size=4, fsdp_devices=4, gpu_count=4)
-    if recipe == cf.QUAD_DIFF_CONFIG:
+    if cf.CONFIGS[recipe] in cf.QUAD_LOSS_MODES:
         with pytest.raises(ValueError, match="four GPUs"):
             cf.validate_training_topology(recipe, batch_size=4, fsdp_devices=2, gpu_count=2)
     else:

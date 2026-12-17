@@ -359,7 +359,7 @@ class _QuadDataset:
     def __getitem__(self, item):
         index, attention = item
         result = self.dataset[index]
-        if self.mode == "ccfa_ours" and attention is not None:
+        if self.mode in _bpx_cf.QUAD_LOSS_MODES and attention is not None:
             result["attention_edges"] = np.asarray(attention, dtype=bool)
         return result
 
@@ -375,13 +375,12 @@ class _Stage2DataLoader(DataLoader):
         return self._config
 
     def __iter__(self):
-        names = {
-            "policy_cfg": ("null_prompt", "null_prompt_mask"),
-            "ccfa_ours": ("task_token_mask",),
-        }.get(self.mode, ())
+        names = ("null_prompt", "null_prompt_mask") if self.mode == "policy_cfg" else (
+            ("task_token_mask",) if self.mode in _bpx_cf.CAD_MODES else ()
+        )
         for batch in self._loader:
             extras = {key: batch[key] for key in names}
-            if self.mode == "ccfa_ours" and "attention_edges" in batch:
+            if self.mode in _bpx_cf.QUAD_LOSS_MODES and "attention_edges" in batch:
                 extras["attention_edges"] = batch["attention_edges"]
             yield _model.Observation.from_dict(batch), batch["actions"], extras
 
@@ -396,7 +395,7 @@ def _create_stage2_loader(config, data, sharding, num_batches):
     mode = _bpx_cf.CONFIGS[config.name]
     quads, records = _bpx_cf.bound_quads(
         pathlib.Path(config.counterfactual_manifest), pathlib.Path(lerobot_dataset.HF_LEROBOT_HOME) / data.repo_id,
-        pathlib.Path(config.validation_manifest), require_attention=mode == "ccfa_ours",
+        pathlib.Path(config.validation_manifest), require_attention=mode in _bpx_cf.QUAD_LOSS_MODES,
     )
     split = _validation_split.load_split(config.validation_manifest)
     sampler = _bpx_cf.QuadBatchSampler(
@@ -404,9 +403,10 @@ def _create_stage2_loader(config, data, sharding, num_batches):
         old_replay_episodes=split["old_replay_episodes"] if split["schema_version"] == 2 else None,
     )
     dataset = create_torch_dataset(data, config.model.action_horizon, config.model)
-    if mode in {"policy_cfg", "ccfa_ours"}:
+    if mode == "policy_cfg" or mode in _bpx_cf.CAD_MODES:
         data = dataclasses.replace(data, model_transforms=dataclasses.replace(
-            data.model_transforms, inputs=extra_tokens(data.model_transforms.inputs, mode)
+            data.model_transforms, inputs=extra_tokens(
+                data.model_transforms.inputs, mode if mode == "policy_cfg" else "ccfa_ours")
         ))
     dataset = _QuadDataset(transform_dataset(dataset, data), mode)
     loader = TorchDataLoader(

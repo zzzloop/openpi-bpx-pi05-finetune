@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import dataclasses
 import hashlib
+import json
 import pathlib
 import re
 import sys
@@ -245,7 +246,7 @@ def build_train(values: Mapping[str, object]) -> CommandSpec:
             if set(device_ids) != expected:
                 raise ValueError("Invalid Stage-2 CUDA device IDs")
         except ValueError as error:
-            topology = ("GPU 0,1,2,3 / FSDP=4" if config == bpx_counterfactual.QUAD_DIFF_CONFIG
+            topology = ("GPU 0,1,2,3 / FSDP=4" if bpx_counterfactual.CONFIGS[config] in bpx_counterfactual.QUAD_LOSS_MODES
                         else "GPU 2,3 / FSDP=2 或 GPU 0,1,2,3 / FSDP=4")
             raise ValueError(f"第二阶段要求 global BS=4；本组使用 {topology}") from error
         split = _require_stage2_split(values)
@@ -257,10 +258,21 @@ def build_train(values: Mapping[str, object]) -> CommandSpec:
             raise ValueError(f"四元组 manifest 不存在: {quad}")
         if hashlib.sha256(quad.read_bytes()).hexdigest() != split["quad_manifest_sha256"]:
             raise ValueError("四元组 manifest 已变更，需重新分组和归一化")
-        if bpx_counterfactual.sampling_protocol(quad) == bpx_counterfactual.REPLAY_PROTOCOL:
+        protocol = bpx_counterfactual.sampling_protocol(quad)
+        if protocol == bpx_counterfactual.REPLAY_PROTOCOL:
             smoke_units = 4
         if mode == "overwrite" and not str(values.get("init_checkpoint", "")).strip():
             raise ValueError("新实验必须填写共同的 18000 初始化权重")
+        if config in bpx_counterfactual.BIRCH_ABLATION_CONFIGS:
+            source = None
+            if mode == "overwrite":
+                source = pathlib.Path(str(values["init_checkpoint"])).expanduser().resolve()
+                if source.is_file() and source.suffix == ".json":
+                    try:
+                        source = pathlib.Path(json.loads(source.read_text(encoding="utf-8"))["checkpoint_path"]).resolve()
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        raise ValueError("无法读取初始化 checkpoint 清单") from error
+            bpx_counterfactual.validate_birch_ablation(config, steps=steps, protocol=protocol, initial_checkpoint=source)
         stage2_args = (f"--counterfactual-manifest={quad}",)
     wandb_mode = str(values.get("wandb_mode", "offline"))
     if wandb_mode not in {"offline", "online", "disabled"}:
@@ -490,6 +502,8 @@ def build_counterfactual_probe(project_root, values, output: pathlib.Path) -> Co
     argv = [sys.executable, "-u", "-m", "openpi.bpx_studio.counterfactual_probe",
             "--naive", str(values["naive"]), "--qdfm", str(values["qdfm"]),
             f"--l1={a}", f"--l2={b}", "--output", str(output)]
+    if values.get("qdfm_config"):
+        argv.extend(("--qdfm-config", values["qdfm_config"]))
     if values["dataset"].strip():
         if values["oa_npz"].strip() or values["ob_npz"].strip():
             raise ValueError("只选一种输入：LeRobot 或两份 NPZ，不能混用")

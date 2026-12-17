@@ -15,7 +15,7 @@ import numpy as np
 
 from openpi.bpx_studio.episode_replay import inspect_dataset
 from openpi.policies import bpx_constants as bpx
-from openpi.training.bpx_counterfactual import BASE_CONFIG, QUAD_DIFF_CONFIG
+from openpi.training.bpx_counterfactual import BASE_CONFIG, BIRCH_ABLATION_CONFIGS, QUAD_DIFF_CONFIG
 
 
 FIGURE_FILES = {
@@ -144,7 +144,7 @@ def evaluate(args):
     from openpi.shared import normalize
     import jax
 
-    configs = (get_config(BASE_CONFIG), get_config(QUAD_DIFF_CONFIG))
+    configs = (get_config(BASE_CONFIG), get_config(args.qdfm_config))
     prompts = tuple(p.strip() for p in (args.l1, args.l2))
     if any(not p or not p.isascii() for p in prompts) or prompts[0] == prompts[1]:
         raise ValueError("Two distinct nonempty English prompts are required")
@@ -207,7 +207,8 @@ def write_figures(output, observations, prompts, noise, maps, actions, counts, p
         rgb = np.stack([obs["images"]["left_eye"] for obs in observations])
         for label, image in zip(("Oa", "Ob"), rgb, strict=True):
             Image.fromarray(image).save(staged / f"{label}_left_eye.png")
-        labels = ("Naive", "QDFM")
+        compared_config = provenance.get("configs", (BASE_CONFIG, QUAD_DIFF_CONFIG))[1]
+        labels = ("Naive", BIRCH_ABLATION_CONFIGS.get(compared_config, "QDFM"))
         layouts = ("Oa", "Ob")
         fig, axes = plt.subplots(2, 4, figsize=(13, 4.8), constrained_layout=True)
         vmax = float(maps.max())
@@ -254,7 +255,7 @@ def write_figures(output, observations, prompts, noise, maps, actions, counts, p
                             model_labels=labels, layout_labels=layouts, prompts=prompts,
                             joint_names=bpx.BPX_EFFECTIVE_JOINT_NAMES)
         report = {"version": 1, **provenance, "prompts": prompts, "fps": bpx.BPX_FPS, "num_steps": NUM_STEPS,
-                  "axis_order": ["model(Naive,QDFM)", "layout(Oa,Ob)", "command(L1,L2)"],
+                  "axis_order": [f"model({labels[0]},{labels[1]})", "layout(Oa,Ob)", "command(L1,L2)"],
                   "attention": "Last two language layers, task tokens to left-eye keys; summed heads / task-token count",
                   "shared_heat_scale": [0, vmax], "smoothing": False,
                   "scope": "One paired observation per layout; qualitative, neither causal attribution nor evidence of correct object selection"}
@@ -269,6 +270,7 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("l1", "l2"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--qdfm-config", choices=(QUAD_DIFF_CONFIG, *BIRCH_ABLATION_CONFIGS), default=QUAD_DIFF_CONFIG)
     parser.add_argument("--dataset", type=Path)
     for layout in ("oa", "ob"):
         parser.add_argument(f"--{layout}-episode", type=int)
