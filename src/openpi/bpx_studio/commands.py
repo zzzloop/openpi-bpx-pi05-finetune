@@ -6,6 +6,7 @@ import hashlib
 import json
 import pathlib
 import re
+import subprocess
 import sys
 
 from openpi.shared.bpx_paths import CHECKPOINT_ROOT
@@ -13,6 +14,9 @@ from openpi.training import bpx_counterfactual
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _CUDA_DEVICES = re.compile(r"^[0-9]+(?:,[0-9]+)*$")
+_GPU_LIST_ENTRY = re.compile(
+    r"GPU ([0-9]+): .*\(UUID: (GPU-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\)", re.IGNORECASE,
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -92,6 +96,28 @@ def _data_environment(values: Mapping[str, str]) -> dict[str, str]:
         if raw:
             result[environment_name] = str(_output_path(raw, environment_name))
     return result
+
+
+def _physical_gpu_uuids(device_ids: tuple[int, ...]) -> str:
+    """Resolve the displayed NVIDIA indices without relying on CUDA ordinals."""
+    try:
+        result = subprocess.run(
+            ("nvidia-smi", "-L"), check=True, capture_output=True, encoding="utf-8", errors="replace", timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"无法查询物理 GPU UUID，请检查 nvidia-smi -L: {error}") from error
+    devices = {}
+    for line in result.stdout.splitlines():
+        if (entry := _GPU_LIST_ENTRY.fullmatch(line.strip())) and (index := int(entry[1])) in device_ids:
+            if index in devices:
+                raise ValueError(f"nvidia-smi -L 重复报告 GPU {index}，未启动训练")
+            devices[index] = entry[2]
+    missing = [str(index) for index in device_ids if index not in devices]
+    if missing:
+        raise ValueError(f"nvidia-smi -L 未返回有效的物理 GPU UUID：{','.join(missing)}；未启动训练")
+    if len({uuid.casefold() for uuid in devices.values()}) != len(device_ids):
+        raise ValueError("nvidia-smi -L 为所选 GPU 报告了重复 UUID，未启动训练")
+    return ",".join(devices[index] for index in device_ids)
 
 
 def build_audit(project_root: pathlib.Path, values: Mapping[str, object]) -> CommandSpec:
@@ -288,6 +314,10 @@ def build_train(values: Mapping[str, object]) -> CommandSpec:
         raise ValueError("实验目录已存在，请换一个实验名，或选择断点续训，避免覆盖 checkpoint")
     env = _data_environment({key: str(value) for key, value in values.items()})
     env.update(CUDA_VISIBLE_DEVICES=cuda_devices, XLA_PYTHON_CLIENT_MEM_FRACTION=f"{memory_fraction:.4g}")
+    if fsdp_devices == 2 and bpx_counterfactual.CONFIGS.get(config) in bpx_counterfactual.QUAD_LOSS_MODES:
+        # The CUDA mask already selects exactly these two physical devices; do not filter them a second time in JAX.
+        env.update(CUDA_VISIBLE_DEVICES=_physical_gpu_uuids(tuple(map(int, cuda_devices.split(",")))),
+                   JAX_CUDA_VISIBLE_DEVICES="all")
     # Optional cloud tracking must not block the default dashboard workflow.
     # CheckpointManager creates this directory before wandb.init is called.
     if smoke:

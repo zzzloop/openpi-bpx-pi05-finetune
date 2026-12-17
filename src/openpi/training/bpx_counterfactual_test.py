@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -12,6 +13,10 @@ from openpi.bpx_studio import commands
 from openpi.bpx_studio.config_profile import read_config_binding
 from openpi.training import bpx_counterfactual as cf
 from openpi.training import validation_split
+
+
+_GPU2 = "GPU-00000000-0000-0000-0000-000000000002"
+_GPU3 = "GPU-00000000-0000-0000-0000-000000000003"
 
 
 @pytest.fixture
@@ -226,6 +231,15 @@ def test_replay_dashboard_and_norm_dataset_binding(replay_dataset, tmp_path, mon
                        mode="overwrite", cuda_devices="0,1,2,3",
                    fsdp_devices=4, batch_size=4, validation_manifest=str(path), counterfactual_manifest=str(quad),
                    init_checkpoint=str(params.parent), hf_lerobot_home=str(root.parent), stage2_smoke_test=True)
+    gpu_queries = []
+
+    def list_gpus(argv, **kwargs):
+        assert argv == ("nvidia-smi", "-L") and kwargs["check"] and kwargs["timeout"] > 0
+        gpu_queries.append(argv)
+        return SimpleNamespace(stdout=f"GPU 3: NVIDIA GeForce RTX 4090 (UUID: {_GPU3})\n"
+                               f"GPU 2: NVIDIA GeForce RTX 4090 (UUID: {_GPU2})\n")
+
+    monkeypatch.setattr(commands.subprocess, "run", list_gpus)
     for recipe in cf.CONFIGS:
         values = dict(options, config_name=recipe)
         if recipe in cf.BIRCH_ABLATION_CONFIGS:
@@ -247,12 +261,16 @@ def test_replay_dashboard_and_norm_dataset_binding(replay_dataset, tmp_path, mon
             two = commands.build_train(dict(two_gpu, stage2_smoke_test=smoke))
             assert two.argv == tuple("--fsdp-devices=2" if arg == "--fsdp-devices=4" else arg for arg in four.argv)
             assert "--batch-size=4" in two.argv
-            assert two.env == dict(four.env, CUDA_VISIBLE_DEVICES="2,3")
+            assert four.env["CUDA_VISIBLE_DEVICES"] == "0,1,2,3" and "JAX_CUDA_VISIBLE_DEVICES" not in four.env
+            mask = (dict(CUDA_VISIBLE_DEVICES=f"{_GPU2},{_GPU3}", JAX_CUDA_VISIBLE_DEVICES="all")
+                    if cf.CONFIGS[recipe] in cf.QUAD_LOSS_MODES else dict(CUDA_VISIBLE_DEVICES="2,3"))
+            assert two.env == dict(four.env, **mask)
             assert two.total_units == four.total_units == (4 if smoke else values["num_train_steps"])
         with pytest.raises(ValueError, match="global BS=4"):
             commands.build_train(dict(two_gpu, batch_size=2))
         with pytest.raises(ValueError, match=r"GPU 2,3 / FSDP=2"):
             commands.build_train(dict(two_gpu, cuda_devices="1,3"))
+    assert len(gpu_queries) == 2 * len(cf.QUAD_LOSS_MODES)
     monkeypatch.setitem(sys.modules, "lerobot.common.datasets.lerobot_dataset",
                         SimpleNamespace(HF_LEROBOT_HOME=root.parent))
     from dataclasses import dataclass
@@ -278,6 +296,26 @@ def test_training_topology_shared_with_cli(recipe):
     for batch_size, fsdp, count in ((2, 2, 2), (4, 4, 2), (4, 2, 4), (4, 1, 1), (4, 3, 3)):
         with pytest.raises(ValueError, match="global BS=4"):
             cf.validate_training_topology(recipe, batch_size=batch_size, fsdp_devices=fsdp, gpu_count=count)
+
+
+@pytest.mark.parametrize(("stdout", "message"), [
+    (f"GPU 2: card (UUID: {_GPU2})\nGPU 3: card (UUID: N/A)\n", "有效的物理 GPU UUID：3"),
+    (f"GPU 2: card (UUID: {_GPU2})\nGPU 2: card (UUID: {_GPU3})\n", "重复报告 GPU 2"),
+    (f"GPU 2: card (UUID: {_GPU2})\nGPU 3: card (UUID: {_GPU2})\n", "重复 UUID"),
+])
+def test_quad_gpu_uuid_lookup_never_falls_back(stdout, message, monkeypatch):
+    monkeypatch.setattr(commands.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=stdout))
+    with pytest.raises(ValueError, match=message):
+        commands._physical_gpu_uuids((2, 3))
+
+
+def test_quad_gpu_uuid_lookup_timeout(monkeypatch):
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(commands.subprocess, "run", timeout)
+    with pytest.raises(ValueError, match="无法查询物理 GPU UUID"):
+        commands._physical_gpu_uuids((2, 3))
 
 
 @pytest.mark.parametrize("tamper", ["source_order", "estimated", "old_in_quad", "provenance"])

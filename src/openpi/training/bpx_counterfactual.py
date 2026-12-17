@@ -46,7 +46,8 @@ def validate_training_topology(config_name: str, *, batch_size: int, fsdp_device
     method = CONFIGS[config_name]
     if batch_size != 4 or gpu_count not in (2, 4) or fsdp_devices != gpu_count:
         raise ValueError(
-            f"BPX Stage-2 {method} requires global BS=4, two or four GPUs, and FSDP equal to GPU count"
+            f"BPX Stage-2 {method} requires global BS=4, two or four GPUs, and FSDP equal to GPU count; "
+            f"got global BS={batch_size}, FSDP={fsdp_devices}, visible GPUs={gpu_count}"
         )
 
 

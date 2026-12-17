@@ -95,7 +95,7 @@ python scripts/verify_bpx_studio.py
 
 在「05 · 模型训练 → 训练流程 → Birch · 核心模块消融」选 `ccfa_no_cad`、`ccfa_no_qdfm` 或 `ccfa_ind_noise`。对应 Config 为 `pi05_bpx_cf_no_cad`、`pi05_bpx_cf_no_qdfm`、`pi05_bpx_cf_ind_noise`。均使用 Birch 原来的 `replay15_v003` 数据、四元组 Manifest、验证划分与训练部分归一化；分别新建实验，使用同一 Stage-1 优选 18000 权重、50000 更新、全局 BS=4、H=30。默认全参数微调，不使用 GradScale。不能拿旧的 Stage-1 优化器状态继续。
 
-完整 QDFM 与三组消融都支持 `GPU 2,3 / FSDP=2` 或 `GPU 0,1,2,3 / FSDP=4`。双卡仍在一次更新内处理完整四元组，不把全局 BS 降为 2。先逐个执行「GPU 预检」，确认四次更新和 held-out CFM 均通过，再开正式训练。已有实验的断点续训仍须保持该实验原有的 FSDP 配置。
+完整 QDFM 与三组消融都支持 `GPU 2,3 / FSDP=2` 或 `GPU 0,1,2,3 / FSDP=4`。双卡时页面仍填 `2,3`，工作台用 `nvidia-smi -L` 把它们解析为物理卡 UUID，再传给 CUDA；查询失败时不会用数字编号回退。双卡仍在一次更新内处理完整四元组，不把全局 BS 降为 2。先逐个执行「GPU 预检」，确认四次更新和 held-out CFM 均通过，再开正式训练。已有实验的断点续训仍须保持该实验原有的 FSDP 配置。
 
 普通批次继续只算 FM。四元组批次：`ccfa_no_cad` 关闭所有注意力监督；`ccfa_no_qdfm` 只关闭差分流项；`ccfa_ind_noise` 独立采样四角色的噪声但仍共享时间与增强，保留注意力，且差分目标包含 `eps_i - eps_j`（即用 `v+A-eps` 计算残差）。不把独立噪声硬塞进原来的零噪声差目标。
 
